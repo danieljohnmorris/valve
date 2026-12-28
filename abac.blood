@@ -1,0 +1,392 @@
+namespace valve
+
+/// Maximum ABAC predicate AST nesting depth.
+pub const MAX_PREDICATE_DEPTH: u64 = 32
+/// Maximum total AST nodes in a single ABAC predicate.
+pub const MAX_PREDICATE_NODES: u64 = 256
+/// Maximum evaluation steps per `eval_predicate` call (bounds standalone calls too).
+pub const MAX_EVAL_STEPS: u64 = 512
+/// Maximum entries permitted in one `AttrBag`.
+pub const MAX_ATTR_BAG_ENTRIES: u64 = 128
+/// Maximum byte length of an attribute key.
+pub const MAX_ATTR_KEY_LEN: u64 = 128
+/// Maximum byte length of a single string attribute or literal.
+pub const MAX_ATTR_STR_LEN: u64 = 4096
+/// Maximum elements in a `StrList` attribute or literal.
+pub const MAX_ATTR_LIST_LEN: u64 = 256
+
+/// Three-valued ABAC evaluation result.
+/// Prevents `.Not(...)` or conditional `Deny` rules from failing open when attributes are
+/// missing, mistyped, oversized, or over depth/step limits.
+@derive(Copy, Eq, Show)
+pub enum PredicateResult {
+    Match,
+    NoMatch,
+    Indeterminate,
+}
+
+/// Typed attribute value for ABAC predicates.
+@derive(Eq, Show)
+pub enum AttrValue {
+    Str(str),
+    Int(i64),
+    Bool(bool),
+    StrList(Vec<str>),
+}
+
+priv fn attr_value_within_bounds(v: AttrValue) -> bool {
+    match v {
+        .Str(s) => s.len() <= MAX_ATTR_STR_LEN
+        .Int(_) => true
+        .Bool(_) => true
+        .StrList(xs) => {
+            if xs.len() > MAX_ATTR_LIST_LEN {
+                return false
+            }
+            for x in xs {
+                if x.len() > MAX_ATTR_STR_LEN {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Key-value bag of typed attributes (for subject, resource, or environment).
+@derive(Eq, Show)
+pub struct AttrBag {
+    priv attrs: Map<str, AttrValue>,
+}
+
+pub fn AttrBag.new() -> AttrBag {
+    AttrBag { attrs: Map.new<str, AttrValue>() }
+}
+
+pub fn AttrBag.len(b: AttrBag) -> u64 {
+    b.attrs.len()
+}
+
+/// Unchecked convenience builder (bounds are still enforced at evaluation time).
+pub fn AttrBag.with_str(move b: AttrBag, key: str, value: str) -> AttrBag {
+    b.attrs.insert(key.clone(), .Str(value.clone()))
+    b
+}
+
+/// Unchecked convenience builder (bounds are still enforced at evaluation time).
+pub fn AttrBag.with_int(move b: AttrBag, key: str, value: i64) -> AttrBag {
+    b.attrs.insert(key.clone(), .Int(value))
+    b
+}
+
+/// Unchecked convenience builder (bounds are still enforced at evaluation time).
+pub fn AttrBag.with_bool(move b: AttrBag, key: str, value: bool) -> AttrBag {
+    b.attrs.insert(key.clone(), .Bool(value))
+    b
+}
+
+/// Unchecked convenience builder (bounds are still enforced at evaluation time).
+pub fn AttrBag.with_list(move b: AttrBag, key: str, values: Vec<str>) -> AttrBag {
+    b.attrs.insert(key.clone(), .StrList(values.clone()))
+    b
+}
+
+priv fn check_bag_key_and_capacity(b: AttrBag, key: str) fails { Error } {
+    if key.is_empty() || key.len() > MAX_ATTR_KEY_LEN {
+        fail .InvalidRequest("attribute key must be 1..=$MAX_ATTR_KEY_LEN bytes")
+    }
+    if b.attrs.lookup(key) is .None && b.attrs.len() >= MAX_ATTR_BAG_ENTRIES {
+        fail .BudgetExceeded(MAX_ATTR_BAG_ENTRIES)
+    }
+}
+
+/// Checked builder: validates key length, bag cardinality, and string byte length BEFORE cloning.
+pub fn AttrBag.try_with_str(move b: AttrBag, key: str, value: str) -> AttrBag fails { Error } {
+    check_bag_key_and_capacity(b, key)?
+    if value.len() > MAX_ATTR_STR_LEN {
+        fail .InvalidRequest("string attribute exceeds MAX_ATTR_STR_LEN ($MAX_ATTR_STR_LEN)")
+    }
+    b.attrs.insert(key.clone(), .Str(value.clone()))
+    b
+}
+
+/// Checked builder: validates key length and bag cardinality BEFORE insertion.
+pub fn AttrBag.try_with_int(move b: AttrBag, key: str, value: i64) -> AttrBag fails { Error } {
+    check_bag_key_and_capacity(b, key)?
+    b.attrs.insert(key.clone(), .Int(value))
+    b
+}
+
+/// Checked builder: validates key length and bag cardinality BEFORE insertion.
+pub fn AttrBag.try_with_bool(move b: AttrBag, key: str, value: bool) -> AttrBag fails { Error } {
+    check_bag_key_and_capacity(b, key)?
+    b.attrs.insert(key.clone(), .Bool(value))
+    b
+}
+
+/// Checked builder: validates key length, bag cardinality, list length, and item lengths BEFORE cloning.
+pub fn AttrBag.try_with_list(move b: AttrBag, key: str, values: Vec<str>) -> AttrBag fails { Error } {
+    check_bag_key_and_capacity(b, key)?
+    if values.len() > MAX_ATTR_LIST_LEN {
+        fail .InvalidRequest("list attribute exceeds MAX_ATTR_LIST_LEN ($MAX_ATTR_LIST_LEN)")
+    }
+    for v in values {
+        if v.len() > MAX_ATTR_STR_LEN {
+            fail .InvalidRequest("list element exceeds MAX_ATTR_STR_LEN ($MAX_ATTR_STR_LEN)")
+        }
+    }
+    b.attrs.insert(key.clone(), .StrList(values.clone()))
+    b
+}
+
+pub fn AttrBag.get(b: AttrBag, key: str) -> Option<AttrValue> {
+    b.attrs.lookup(key)
+}
+
+/// Reference to a subject/resource/environment attribute or a literal value.
+@derive(Eq, Show)
+pub enum ValueRef {
+    Subject(str),
+    Resource(str),
+    Env(str),
+    Lit(AttrValue),
+}
+
+/// Safe, bounded ABAC predicate AST.
+@derive(Eq, Show)
+pub enum Predicate {
+    Eq(ValueRef, ValueRef),
+    Neq(ValueRef, ValueRef),
+    Lt(ValueRef, ValueRef),
+    Lte(ValueRef, ValueRef),
+    Gt(ValueRef, ValueRef),
+    Gte(ValueRef, ValueRef),
+    /// True if `list_ref` resolves to `AttrValue.StrList` containing `item_ref` (`AttrValue.Str`).
+    Contains { list_ref: ValueRef, item_ref: ValueRef },
+    And(Vec<Predicate>),
+    Or(Vec<Predicate>),
+    Not(Predicate),
+}
+
+priv fn validate_value_ref(v: ValueRef) fails { Error } {
+    match v {
+        .Subject(k) => {
+            if k.is_empty() || k.len() > 128 {
+                fail .InvalidPredicate("subject attribute key must be 1..=128 bytes")
+            }
+        }
+        .Resource(k) => {
+            if k.is_empty() || k.len() > 128 {
+                fail .InvalidPredicate("resource attribute key must be 1..=128 bytes")
+            }
+        }
+        .Env(k) => {
+            if k.is_empty() || k.len() > 128 {
+                fail .InvalidPredicate("env attribute key must be 1..=128 bytes")
+            }
+        }
+        .Lit(val) => {
+            if !attr_value_within_bounds(val) {
+                fail .InvalidPredicate("literal attribute value exceeds payload bounds")
+            }
+        }
+    }
+}
+
+/// Validate predicate AST depth, node count, and literal payload bounds at policy installation time.
+pub fn validate_predicate(pred: Predicate) fails { Error } {
+    let nodes: u64 = 0
+    validate_predicate_rec(pred, 0, mut nodes)?
+}
+
+priv fn validate_predicate_rec(pred: Predicate, depth: u64, mut nodes: u64) fails { Error } {
+    if depth >= MAX_PREDICATE_DEPTH {
+        fail .InvalidPredicate("predicate exceeds MAX_PREDICATE_DEPTH ($MAX_PREDICATE_DEPTH)")
+    }
+    nodes += 1
+    if nodes > MAX_PREDICATE_NODES {
+        fail .InvalidPredicate("predicate exceeds MAX_PREDICATE_NODES ($MAX_PREDICATE_NODES)")
+    }
+    match pred {
+        .Eq(a, b) => { validate_value_ref(a)?; validate_value_ref(b)? }
+        .Neq(a, b) => { validate_value_ref(a)?; validate_value_ref(b)? }
+        .Lt(a, b) => { validate_value_ref(a)?; validate_value_ref(b)? }
+        .Lte(a, b) => { validate_value_ref(a)?; validate_value_ref(b)? }
+        .Gt(a, b) => { validate_value_ref(a)?; validate_value_ref(b)? }
+        .Gte(a, b) => { validate_value_ref(a)?; validate_value_ref(b)? }
+        .Contains { list_ref, item_ref } => { validate_value_ref(list_ref)?; validate_value_ref(item_ref)? }
+        .And(ps) => {
+            if ps.is_empty() {
+                fail .InvalidPredicate("Predicate.And must not be empty")
+            }
+            for p in ps {
+                validate_predicate_rec(p, depth + 1, mut nodes)?
+            }
+        }
+        .Or(ps) => {
+            if ps.is_empty() {
+                fail .InvalidPredicate("Predicate.Or must not be empty")
+            }
+            for p in ps {
+                validate_predicate_rec(p, depth + 1, mut nodes)?
+            }
+        }
+        .Not(inner) => validate_predicate_rec(inner, depth + 1, mut nodes)?
+    }
+}
+
+priv fn same_variant(a: AttrValue, b: AttrValue) -> bool {
+    match a {
+        .Str(_) => b is .Str(_)
+        .Int(_) => b is .Int(_)
+        .Bool(_) => b is .Bool(_)
+        .StrList(_) => b is .StrList(_)
+    }
+}
+
+priv fn resolve_ref(v: ValueRef, subject: AttrBag, resource: AttrBag, env: AttrBag) -> Option<AttrValue> {
+    let raw: Option<AttrValue> = match v {
+        .Subject(k) => subject.get(k)
+        .Resource(k) => resource.get(k)
+        .Env(k) => env.get(k)
+        .Lit(val) => .Some(val.clone())
+    }
+    match raw {
+        .Some(val) => {
+            if attr_value_within_bounds(val) {
+                .Some(val)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Evaluate an ABAC predicate with three-valued semantics (`Match`, `NoMatch`, `Indeterminate`).
+/// Enforces depth, node/step budget, bag cardinality, and payload size bounds even when called
+/// directly without `Enforcer.add_policy`.
+pub fn eval_predicate(pred: Predicate, subject: AttrBag, resource: AttrBag, env: AttrBag) -> PredicateResult {
+    if subject.len() > MAX_ATTR_BAG_ENTRIES
+        || resource.len() > MAX_ATTR_BAG_ENTRIES
+        || env.len() > MAX_ATTR_BAG_ENTRIES
+    {
+        return .Indeterminate
+    }
+    let steps: u64 = 0
+    eval_predicate_bounded(pred, subject, resource, env, 0, mut steps)
+}
+
+priv fn eval_predicate_bounded(
+    pred: Predicate,
+    subject: AttrBag,
+    resource: AttrBag,
+    env: AttrBag,
+    depth: u64,
+    mut steps: u64,
+) -> PredicateResult {
+    steps += 1
+    if steps > MAX_EVAL_STEPS {
+        return .Indeterminate
+    }
+    if depth >= MAX_PREDICATE_DEPTH {
+        return .Indeterminate
+    }
+    match pred {
+        .Eq(a, b) => {
+            let .Some(va) = resolve_ref(a, subject, resource, env) else { return .Indeterminate }
+            let .Some(vb) = resolve_ref(b, subject, resource, env) else { return .Indeterminate }
+            if !same_variant(va, vb) {
+                return .Indeterminate
+            }
+            if va == vb { .Match } else { .NoMatch }
+        }
+        .Neq(a, b) => {
+            let .Some(va) = resolve_ref(a, subject, resource, env) else { return .Indeterminate }
+            let .Some(vb) = resolve_ref(b, subject, resource, env) else { return .Indeterminate }
+            if !same_variant(va, vb) {
+                return .Indeterminate
+            }
+            if va != vb { .Match } else { .NoMatch }
+        }
+        .Lt(a, b) => {
+            let .Some(.Int(ia)) = resolve_ref(a, subject, resource, env) else { return .Indeterminate }
+            let .Some(.Int(ib)) = resolve_ref(b, subject, resource, env) else { return .Indeterminate }
+            if ia < ib { .Match } else { .NoMatch }
+        }
+        .Lte(a, b) => {
+            let .Some(.Int(ia)) = resolve_ref(a, subject, resource, env) else { return .Indeterminate }
+            let .Some(.Int(ib)) = resolve_ref(b, subject, resource, env) else { return .Indeterminate }
+            if ia <= ib { .Match } else { .NoMatch }
+        }
+        .Gt(a, b) => {
+            let .Some(.Int(ia)) = resolve_ref(a, subject, resource, env) else { return .Indeterminate }
+            let .Some(.Int(ib)) = resolve_ref(b, subject, resource, env) else { return .Indeterminate }
+            if ia > ib { .Match } else { .NoMatch }
+        }
+        .Gte(a, b) => {
+            let .Some(.Int(ia)) = resolve_ref(a, subject, resource, env) else { return .Indeterminate }
+            let .Some(.Int(ib)) = resolve_ref(b, subject, resource, env) else { return .Indeterminate }
+            if ia >= ib { .Match } else { .NoMatch }
+        }
+        .Contains { list_ref, item_ref } => {
+            let .Some(.StrList(xs)) = resolve_ref(list_ref, subject, resource, env) else { return .Indeterminate }
+            let .Some(.Str(needle)) = resolve_ref(item_ref, subject, resource, env) else { return .Indeterminate }
+            for x in xs {
+                steps += 1
+                if steps > MAX_EVAL_STEPS {
+                    return .Indeterminate
+                }
+                if x == needle {
+                    return .Match
+                }
+            }
+            .NoMatch
+        }
+        .And(preds) => {
+            if preds.is_empty() {
+                return .Indeterminate
+            }
+            let saw_indeterminate = false
+            for p in preds {
+                match eval_predicate_bounded(p, subject, resource, env, depth + 1, mut steps) {
+                    .NoMatch => return .NoMatch
+                    .Indeterminate => {
+                        if steps > MAX_EVAL_STEPS {
+                            return .Indeterminate
+                        }
+                        saw_indeterminate = true
+                    }
+                    .Match => {}
+                }
+            }
+            if saw_indeterminate { .Indeterminate } else { .Match }
+        }
+        .Or(preds) => {
+            if preds.is_empty() {
+                return .Indeterminate
+            }
+            let saw_indeterminate = false
+            for p in preds {
+                match eval_predicate_bounded(p, subject, resource, env, depth + 1, mut steps) {
+                    .Match => return .Match
+                    .Indeterminate => {
+                        if steps > MAX_EVAL_STEPS {
+                            return .Indeterminate
+                        }
+                        saw_indeterminate = true
+                    }
+                    .NoMatch => {}
+                }
+            }
+            if saw_indeterminate { .Indeterminate } else { .NoMatch }
+        }
+        .Not(inner) => {
+            match eval_predicate_bounded(inner, subject, resource, env, depth + 1, mut steps) {
+                .Match => .NoMatch
+                .NoMatch => .Match
+                .Indeterminate => .Indeterminate
+            }
+        }
+    }
+}

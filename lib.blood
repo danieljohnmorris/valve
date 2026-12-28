@@ -1,0 +1,5 @@
+namespace valve
+
+/// `valve` — Pure-Blood, zero-capability (`caps: []`) RBAC, ABAC, and Zanzibar-style ReBAC
+/// authorization policy engine.
+pub const VERSION: str = "0.1.0"

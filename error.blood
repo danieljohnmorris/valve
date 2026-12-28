@@ -1,0 +1,168 @@
+namespace valve
+
+/// Reserved prefix for role identifiers so concrete principals and roles occupy disjoint namespaces.
+pub const ROLE_PREFIX: str = "role:"
+
+/// Uniform error type for `valve` policy validation, parsing, serialization, and graph limits.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidPolicy(str),
+    InvalidRequest(str),
+    InvalidTuple(str),
+    InvalidPredicate(str),
+    UnsupportedExport(str),
+    DepthExceeded(u64),
+    BudgetExceeded(u64),
+    ParseError { line: u64, message: str },
+    NotFound,
+}
+
+/// Validate a canonical identifier or pattern:
+/// - non-empty, bounded length
+/// - no leading or trailing whitespace (agrees with `str.trim()`)
+/// - no NUL, CR, LF, ASCII control characters (< 0x20 or 0x7F), or `,` (CSV delimiter)
+priv fn validate_ident(field: str, value: str, max_len: u64) fails { Error } {
+    if value.is_empty() {
+        fail .InvalidPolicy("$field must not be empty")
+    }
+    if value.len() > max_len {
+        fail .InvalidPolicy("$field exceeds max length ($max_len bytes)")
+    }
+    if value.trim() != value {
+        fail .InvalidPolicy("$field must not have leading or trailing whitespace")
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 {
+            fail .InvalidPolicy("$field must not contain control characters")
+        }
+        if b == 44 {
+            fail .InvalidPolicy("$field must not contain commas")
+        }
+    }
+}
+
+/// Validate a role identifier (must use the reserved `role:` namespace, non-empty name, no `*` or `/`).
+priv fn validate_role_ident(field: str, value: str) fails { Error } {
+    validate_ident(field, value, 256)?
+    if !value.starts_with(ROLE_PREFIX) || value.len() <= ROLE_PREFIX.len() {
+        fail .InvalidPolicy("$field must use reserved role prefix '$ROLE_PREFIX<name>'")
+    }
+    if value.contains("*") || value.contains("/") {
+        fail .InvalidPolicy("$field must not contain '*' or '/'")
+    }
+}
+
+/// Validate a principal identifier (must NOT use `role:` prefix, no `*` or `/`).
+priv fn validate_principal_ident(field: str, value: str) fails { Error } {
+    validate_ident(field, value, 256)?
+    if value.starts_with(ROLE_PREFIX) {
+        fail .InvalidPolicy("$field must not use reserved role prefix '$ROLE_PREFIX'")
+    }
+    if value.contains("*") || value.contains("/") {
+        fail .InvalidPolicy("$field must not contain '*' or '/'")
+    }
+}
+
+/// Validate a policy subject selector: `"*"` (any principal), `"role:<name>"` (exact role),
+/// or an exact literal principal (no `*` or `/`).
+priv fn validate_subject_selector(value: str) fails { Error } {
+    validate_ident("rule.subject", value, 256)?
+    if value == "*" {
+        return
+    }
+    if value.starts_with(ROLE_PREFIX) {
+        validate_role_ident("rule.subject", value)?
+        return
+    }
+    if value.contains("*") || value.contains("/") {
+        fail .InvalidPolicy("rule.subject must be '*', a 'role:<name>' identifier, or a literal principal without '*' or '/'")
+    }
+}
+
+/// Validate a policy domain selector: `"*"` (global) or exact tenant identifier (no `*` or `/`).
+priv fn validate_domain_selector(value: str) fails { Error } {
+    validate_ident("rule.domain", value, 256)?
+    if value == "*" {
+        return
+    }
+    if value.contains("*") || value.contains("/") {
+        fail .InvalidPolicy("rule.domain must be '*' or a literal tenant identifier without '*' or '/'")
+    }
+}
+
+/// Validate a policy object selector: `"*"`, a valid canonical path pattern (starting with `/`),
+/// or an opaque literal resource ID (no `*` and not starting with `/`).
+priv fn validate_object_selector(value: str) fails { Error } {
+    validate_ident("rule.object", value, 512)?
+    if value == "*" {
+        return
+    }
+    if value.starts_with("/") {
+        if !is_valid_path_pattern(value) {
+            fail .InvalidPolicy("rule.object is not a valid canonical path pattern")
+        }
+        return
+    }
+    if value.contains("*") {
+        fail .InvalidPolicy("non-path rule.object must be '*' or a literal resource identifier without '*'")
+    }
+}
+
+/// Validate a policy action selector: `"*"` or an action literal/glob (no leading `/`, `\`, `?`, `#`).
+priv fn validate_action_selector(value: str) fails { Error } {
+    validate_ident("rule.action", value, 128)?
+    if value.starts_with("/") {
+        fail .InvalidPolicy("rule.action must not start with '/'")
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == 92 || b == 63 || b == 35 {
+            fail .InvalidPolicy("rule.action contains forbidden character")
+        }
+    }
+}
+
+/// Validate a concrete ReBAC tuple field (emits `Error.InvalidTuple`, rejects `*`).
+priv fn validate_tuple_ident(field: str, value: str, max_len: u64, allow_wildcard: bool) fails { Error } {
+    if value.is_empty() {
+        fail .InvalidTuple("$field must not be empty")
+    }
+    if value.len() > max_len {
+        fail .InvalidTuple("$field exceeds max length ($max_len bytes)")
+    }
+    if value.trim() != value {
+        fail .InvalidTuple("$field must not have leading or trailing whitespace")
+    }
+    if !allow_wildcard && value == "*" {
+        fail .InvalidTuple("$field must be concrete (wildcard '*' is not allowed here)")
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 || b == 44 {
+            fail .InvalidTuple("$field contains forbidden control or delimiter character")
+        }
+    }
+}
+
+/// Validate a concrete request field (emits `Error.InvalidRequest`, rejects `"*"` sentinel).
+priv fn validate_concrete(field: str, value: str, max_len: u64) fails { Error } {
+    if value.is_empty() {
+        fail .InvalidRequest("$field must not be empty")
+    }
+    if value.len() > max_len {
+        fail .InvalidRequest("$field exceeds max length ($max_len bytes)")
+    }
+    if value == "*" {
+        fail .InvalidRequest("$field must not be wildcard sentinel '*'")
+    }
+    if value.trim() != value {
+        fail .InvalidRequest("$field must not have leading or trailing whitespace")
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 || b == 44 {
+            fail .InvalidRequest("$field contains forbidden control or delimiter character")
+        }
+    }
+}

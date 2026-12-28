@@ -1,0 +1,626 @@
+namespace valve
+
+/// Default maximum ReBAC graph traversal depth.
+pub const DEFAULT_MAX_REBAC_DEPTH: u64 = 16
+/// Default maximum visited states per ReBAC evaluation.
+pub const DEFAULT_MAX_REBAC_VISITED: u64 = 2048
+/// Default maximum graph operations (candidates, tuples, and rewrites examined) per ReBAC operation.
+pub const DEFAULT_MAX_REBAC_WORK: u64 = 8192
+/// Maximum total tuples stored in one `RebacGraph`.
+pub const MAX_REBAC_TUPLES: u64 = 100_000
+/// Maximum total schema rewrite rules stored in one `RebacGraph`.
+pub const MAX_REBAC_RULES: u64 = 4096
+
+/// Strongly typed entity reference (`kind:id`, e.g., `EntityRef.new("doc", "42")`).
+/// Prevents transposing entity type and entity ID at call sites.
+@derive(Eq, Hash, Show)
+pub struct EntityRef {
+    pub kind: str,
+    pub id: str,
+}
+
+pub fn EntityRef.new(kind: str, id: str) -> EntityRef {
+    EntityRef { kind: kind.clone(), id: id.clone() }
+}
+
+/// A tenant-scoped Google Zanzibar / SpiceDB-style relationship tuple:
+/// `[tenant] object#relation@subject[#subject_relation]`
+@derive(Eq, Hash, Show)
+pub struct Tuple {
+    pub tenant: str,
+    pub object: EntityRef,
+    pub relation: str,
+    pub subject: EntityRef,
+    /// Optional userset relation on the subject (e.g. `team:eng#member`).
+    pub subject_relation: Option<str>,
+}
+
+pub fn Tuple.direct(
+    tenant: str,
+    object: EntityRef,
+    relation: str,
+    subject: EntityRef,
+) -> Tuple {
+    Tuple {
+        tenant: tenant.clone()
+        object: object.clone()
+        relation: relation.clone()
+        subject: subject.clone()
+        subject_relation: .None
+    }
+}
+
+pub fn Tuple.userset(
+    tenant: str,
+    object: EntityRef,
+    relation: str,
+    subject: EntityRef,
+    subject_relation: str,
+) -> Tuple {
+    Tuple {
+        tenant: tenant.clone()
+        object: object.clone()
+        relation: relation.clone()
+        subject: subject.clone()
+        subject_relation: .Some(subject_relation.clone())
+    }
+}
+
+/// Schema rewrite rule for derived ReBAC relations (shared schema across tenants).
+@derive(Eq, Hash, Show)
+pub enum RelationRule {
+    /// On `object_type`, having `from_relation` also grants `grants_relation`.
+    Implies {
+        object_type: str,
+        from_relation: str,
+        grants_relation: str,
+    },
+    /// On `object_type`, `relation` is granted if the subject has `computed_relation`
+    /// on a concrete parent of `parent_type` referenced by `tupleset_relation`.
+    TupleToUserset {
+        object_type: str,
+        relation: str,
+        tupleset_relation: str,
+        parent_type: str,
+        computed_relation: str,
+    },
+}
+
+/// Structured, delimiter-safe proof step recorded during `RebacGraph.check_explain`.
+@derive(Eq, Show)
+pub enum ProofStep {
+    Target { object: EntityRef, relation: str },
+    Direct { subject: EntityRef, is_public_wildcard: bool },
+    Userset { subject: EntityRef, subject_relation: str },
+    Implies { object: EntityRef, from_relation: str },
+    TupleToUserset { tupleset_relation: str, parent: EntityRef, computed_relation: str },
+}
+
+/// Explicit outcome of a ReBAC check (distinguishes proven denial from depth/budget exhaustion).
+@derive(Eq, Show)
+pub enum RebacOutcome {
+    Allowed(Vec<ProofStep>),
+    Denied,
+    DepthExceeded(u64),
+    BudgetExceeded(u64),
+    InvalidQuery(str),
+}
+
+pub fn RebacOutcome.is_allowed(o: RebacOutcome) -> bool {
+    o is .Allowed(_)
+}
+
+/// Structured hash key for tenant-isolated tuple lookup and cycle-safe BFS visited tracking.
+@derive(Eq, Hash, Show)
+priv struct SearchKey {
+    pub tenant: str,
+    pub object_type: str,
+    pub object_id: str,
+    pub relation: str,
+}
+
+@derive(Eq, Hash, Show)
+priv struct TenantKindKey {
+    pub tenant: str,
+    pub object_kind: str,
+}
+
+@derive(Eq, Hash, Show)
+priv struct TenantObjKey {
+    pub tenant: str,
+    pub object: EntityRef,
+}
+
+@derive(Eq, Hash, Show)
+priv struct RuleKey {
+    pub object_type: str,
+    pub target_relation: str,
+}
+
+priv struct SearchNode {
+    pub key: SearchKey,
+    pub path: Vec<ProofStep>,
+}
+
+/// Indexed, tenant-scoped Zanzibar-style ReBAC graph with cycle-safe, work-bounded BFS
+/// and full index reclamation on tuple/rule deletion.
+@derive(Eq, Show)
+pub struct RebacGraph {
+    priv tuple_set: Set<Tuple>,
+    priv tuple_index: Map<SearchKey, Vec<Tuple>>,
+    priv tenant_objects: Map<TenantKindKey, Vec<EntityRef>>,
+    priv tenant_object_counts: Map<TenantObjKey, u64>,
+    priv rule_set: Set<RelationRule>,
+    priv rule_index: Map<RuleKey, Vec<RelationRule>>,
+    priv max_depth: u64,
+    priv max_visited: u64,
+    priv max_work: u64,
+    priv allow_public_wildcard: bool,
+    priv public_wildcard_count: u64,
+}
+
+pub fn RebacGraph.new() -> RebacGraph {
+    RebacGraph {
+        tuple_set: Set.new<Tuple>()
+        tuple_index: Map.new<SearchKey, Vec<Tuple>>()
+        tenant_objects: Map.new<TenantKindKey, Vec<EntityRef>>()
+        tenant_object_counts: Map.new<TenantObjKey, u64>()
+        rule_set: Set.new<RelationRule>()
+        rule_index: Map.new<RuleKey, Vec<RelationRule>>()
+        max_depth: DEFAULT_MAX_REBAC_DEPTH
+        max_visited: DEFAULT_MAX_REBAC_VISITED
+        max_work: DEFAULT_MAX_REBAC_WORK
+        allow_public_wildcard: false
+        public_wildcard_count: 0
+    }
+}
+
+pub fn RebacGraph.with_limits(max_depth: u64, max_visited: u64) -> RebacGraph fails { Error } {
+    RebacGraph.with_work_limits(max_depth, max_visited, DEFAULT_MAX_REBAC_WORK)?
+}
+
+pub fn RebacGraph.with_work_limits(max_depth: u64, max_visited: u64, max_work: u64) -> RebacGraph fails { Error } {
+    if max_depth == 0 || max_depth > 128 {
+        fail .InvalidTuple("ReBAC max_depth must be in 1..=128")
+    }
+    if max_visited == 0 || max_visited > 100_000 {
+        fail .InvalidTuple("ReBAC max_visited must be in 1..=100000")
+    }
+    if max_work == 0 || max_work > 1_000_000 {
+        fail .InvalidTuple("ReBAC max_work must be in 1..=1000000")
+    }
+    RebacGraph {
+        tuple_set: Set.new<Tuple>()
+        tuple_index: Map.new<SearchKey, Vec<Tuple>>()
+        tenant_objects: Map.new<TenantKindKey, Vec<EntityRef>>()
+        tenant_object_counts: Map.new<TenantObjKey, u64>()
+        rule_set: Set.new<RelationRule>()
+        rule_index: Map.new<RuleKey, Vec<RelationRule>>()
+        max_depth: max_depth
+        max_visited: max_visited
+        max_work: max_work
+        allow_public_wildcard: false
+        public_wildcard_count: 0
+    }
+}
+
+pub fn RebacGraph.tuple_count(g: RebacGraph) -> u64 {
+    g.tuple_set.len()
+}
+
+pub fn RebacGraph.public_wildcards_enabled(g: RebacGraph) -> bool {
+    g.allow_public_wildcard
+}
+
+/// Explicitly enable or disable direct terminal public wildcard grants (`subject.id == "*"`).
+/// Disabling fails if the graph still contains active public wildcard tuples.
+pub fn RebacGraph.set_public_wildcards(mut g: RebacGraph, enabled: bool) fails { Error } {
+    if !enabled && g.public_wildcard_count > 0 {
+        fail .InvalidTuple("cannot disable public wildcards while ${g.public_wildcard_count} wildcard tuple(s) remain in graph")
+    }
+    g.allow_public_wildcard = enabled
+}
+
+pub fn RebacGraph.add_tuple(mut g: RebacGraph, t: Tuple) -> bool fails { Error } {
+    validate_tuple_ident("tenant", t.tenant, 128, false)?
+    validate_tuple_ident("object.kind", t.object.kind, 128, false)?
+    validate_tuple_ident("object.id", t.object.id, 256, false)?
+    validate_tuple_ident("relation", t.relation, 128, false)?
+    validate_tuple_ident("subject.kind", t.subject.kind, 128, false)?
+
+    let is_direct_wildcard = t.subject.id == "*" && t.subject_relation is .None
+    if t.subject.id == "*" {
+        if t.subject_relation is .Some(_) {
+            fail .InvalidTuple("wildcard subject '*' is forbidden on userset tuples")
+        }
+        if !g.allow_public_wildcard {
+            fail .InvalidTuple("public wildcard subject '*' is disabled (call set_public_wildcards(true) to opt in)")
+        }
+    }
+    validate_tuple_ident("subject.id", t.subject.id, 256, is_direct_wildcard)?
+    if t.subject_relation is .Some(sr) {
+        validate_tuple_ident("subject_relation", sr, 128, false)?
+    }
+
+    if g.tuple_set.contains(t) {
+        return false
+    }
+    if g.tuple_set.len() >= MAX_REBAC_TUPLES {
+        fail .BudgetExceeded(MAX_REBAC_TUPLES)
+    }
+
+    g.tuple_set.insert(t.clone())
+    if is_direct_wildcard {
+        g.public_wildcard_count += 1
+    }
+
+    let skey = SearchKey {
+        tenant: t.tenant.clone()
+        object_type: t.object.kind.clone()
+        object_id: t.object.id.clone()
+        relation: t.relation.clone()
+    }
+    let bucket = g.tuple_index.lookup(skey) ?? []
+    bucket.push(t.clone())
+    g.tuple_index.insert(skey, bucket)
+
+    // Reference-counted live object tracking per (tenant, object).
+    let okey = TenantObjKey { tenant: t.tenant.clone(), object: t.object.clone() }
+    let prev = g.tenant_object_counts.lookup(okey) ?? 0
+    g.tenant_object_counts.insert(okey, prev + 1)
+    if prev == 0 {
+        let tk = TenantKindKey { tenant: t.tenant.clone(), object_kind: t.object.kind.clone() }
+        let objs = g.tenant_objects.lookup(tk) ?? []
+        objs.push(t.object.clone())
+        g.tenant_objects.insert(tk, objs)
+    }
+    true
+}
+
+/// Remove a tuple and reclaim all associated index buckets and live-object entries when empty.
+pub fn RebacGraph.remove_tuple(mut g: RebacGraph, t: Tuple) -> bool {
+    if !g.tuple_set.contains(t) {
+        return false
+    }
+    g.tuple_set.remove(t)
+    if t.subject.id == "*" && t.subject_relation is .None && g.public_wildcard_count > 0 {
+        g.public_wildcard_count -= 1
+    }
+    let skey = SearchKey {
+        tenant: t.tenant.clone()
+        object_type: t.object.kind.clone()
+        object_id: t.object.id.clone()
+        relation: t.relation.clone()
+    }
+    let bucket = g.tuple_index.lookup(skey) ?? []
+    let kept: Vec<Tuple> = []
+    for existing in bucket {
+        if existing != t {
+            kept.push(existing.clone())
+        }
+    }
+    if kept.is_empty() {
+        g.tuple_index.remove(skey)
+    } else {
+        g.tuple_index.insert(skey, kept)
+    }
+
+    // Decrement live object refcount and reclaim tenant_objects entry when last tuple is removed.
+    let okey = TenantObjKey { tenant: t.tenant.clone(), object: t.object.clone() }
+    let prev = g.tenant_object_counts.lookup(okey) ?? 0
+    if prev <= 1 {
+        g.tenant_object_counts.remove(okey)
+        let tk = TenantKindKey { tenant: t.tenant.clone(), object_kind: t.object.kind.clone() }
+        let objs = g.tenant_objects.lookup(tk) ?? []
+        let kept_objs: Vec<EntityRef> = []
+        for obj in objs {
+            if obj != t.object {
+                kept_objs.push(obj.clone())
+            }
+        }
+        if kept_objs.is_empty() {
+            g.tenant_objects.remove(tk)
+        } else {
+            g.tenant_objects.insert(tk, kept_objs)
+        }
+    } else {
+        g.tenant_object_counts.insert(okey, prev - 1)
+    }
+    true
+}
+
+priv fn rule_index_key(rule: RelationRule) -> RuleKey {
+    match rule {
+        .Implies { object_type, grants_relation, .. } => {
+            RuleKey { object_type: object_type.clone(), target_relation: grants_relation.clone() }
+        }
+        .TupleToUserset { object_type, relation, .. } => {
+            RuleKey { object_type: object_type.clone(), target_relation: relation.clone() }
+        }
+    }
+}
+
+pub fn RebacGraph.add_rule(mut g: RebacGraph, rule: RelationRule) -> bool fails { Error } {
+    match rule {
+        .Implies { object_type, from_relation, grants_relation } => {
+            validate_tuple_ident("object_type", object_type, 128, false)?
+            validate_tuple_ident("from_relation", from_relation, 128, false)?
+            validate_tuple_ident("grants_relation", grants_relation, 128, false)?
+        }
+        .TupleToUserset { object_type, relation, tupleset_relation, parent_type, computed_relation } => {
+            validate_tuple_ident("object_type", object_type, 128, false)?
+            validate_tuple_ident("relation", relation, 128, false)?
+            validate_tuple_ident("tupleset_relation", tupleset_relation, 128, false)?
+            validate_tuple_ident("parent_type", parent_type, 128, false)?
+            validate_tuple_ident("computed_relation", computed_relation, 128, false)?
+        }
+    }
+    if g.rule_set.contains(rule) {
+        return false
+    }
+    if g.rule_set.len() >= MAX_REBAC_RULES {
+        fail .BudgetExceeded(MAX_REBAC_RULES)
+    }
+    g.rule_set.insert(rule.clone())
+    let rkey = rule_index_key(rule)
+    let bucket = g.rule_index.lookup(rkey) ?? []
+    bucket.push(rule.clone())
+    g.rule_index.insert(rkey, bucket)
+    true
+}
+
+/// Remove a rewrite rule and reclaim empty index buckets.
+pub fn RebacGraph.remove_rule(mut g: RebacGraph, rule: RelationRule) -> bool {
+    if !g.rule_set.contains(rule) {
+        return false
+    }
+    g.rule_set.remove(rule)
+    let rkey = rule_index_key(rule)
+    let bucket = g.rule_index.lookup(rkey) ?? []
+    let kept: Vec<RelationRule> = []
+    for existing in bucket {
+        if existing != rule {
+            kept.push(existing.clone())
+        }
+    }
+    if kept.is_empty() {
+        g.rule_index.remove(rkey)
+    } else {
+        g.rule_index.insert(rkey, kept)
+    }
+    true
+}
+
+priv fn check_explain_with_budget(
+    g: RebacGraph,
+    tenant: str,
+    subject: EntityRef,
+    relation: str,
+    object: EntityRef,
+    mut work_used: u64,
+    work_limit: u64,
+) -> RebacOutcome {
+    let q_ok = try {
+        validate_concrete("tenant", tenant, 128)?
+        validate_concrete("subject.kind", subject.kind, 128)?
+        validate_concrete("subject.id", subject.id, 256)?
+        validate_concrete("relation", relation, 128)?
+        validate_concrete("object.kind", object.kind, 128)?
+        validate_concrete("object.id", object.id, 256)?
+    }
+    if q_ok is .Err(e) {
+        return .InvalidQuery("$e")
+    }
+
+    let start_key = SearchKey {
+        tenant: tenant.clone()
+        object_type: object.kind.clone()
+        object_id: object.id.clone()
+        relation: relation.clone()
+    }
+    let visited = Set.new<SearchKey>()
+    visited.insert(start_key.clone())
+
+    let frontier: Vec<SearchNode> = [
+        SearchNode {
+            key: start_key
+            path: [.Target { object: object.clone(), relation: relation.clone() }]
+        }
+    ]
+
+    let depth: u64 = 0
+    let hit_depth_limit = false
+    while !frontier.is_empty() {
+        let next: Vec<SearchNode> = []
+        for node in frontier {
+            // 1. Indexed lookup for (tenant, object, relation) — unrelated tenants are never scanned.
+            let direct_tuples = g.tuple_index.lookup(node.key) ?? []
+            for t in direct_tuples {
+                work_used += 1
+                if work_used > work_limit {
+                    return .BudgetExceeded(work_limit)
+                }
+                match t.subject_relation {
+                    .None => {
+                        let is_wild = g.allow_public_wildcard && t.subject.id == "*"
+                        if t.subject.kind == subject.kind && (t.subject.id == subject.id || is_wild) {
+                            let p = node.path.clone()
+                            p.push(.Direct { subject: t.subject.clone(), is_public_wildcard: is_wild })
+                            return .Allowed(p)
+                        }
+                    }
+                    .Some(srel) => {
+                        let nkey = SearchKey {
+                            tenant: tenant.clone()
+                            object_type: t.subject.kind.clone()
+                            object_id: t.subject.id.clone()
+                            relation: srel.clone()
+                        }
+                        if !visited.contains(nkey) {
+                            if depth >= g.max_depth {
+                                hit_depth_limit = true
+                            } else {
+                                if visited.len() >= g.max_visited {
+                                    return .BudgetExceeded(g.max_visited)
+                                }
+                                visited.insert(nkey.clone())
+                                let p = node.path.clone()
+                                p.push(.Userset { subject: t.subject.clone(), subject_relation: srel.clone() })
+                                next.push(SearchNode { key: nkey, path: p })
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Indexed schema rewrite lookup for (object_type, relation).
+            let rkey = RuleKey {
+                object_type: node.key.object_type.clone()
+                target_relation: node.key.relation.clone()
+            }
+            let matching_rules = g.rule_index.lookup(rkey) ?? []
+            for rule in matching_rules {
+                work_used += 1
+                if work_used > work_limit {
+                    return .BudgetExceeded(work_limit)
+                }
+                match rule {
+                    .Implies { from_relation, .. } => {
+                        let nkey = SearchKey {
+                            tenant: tenant.clone()
+                            object_type: node.key.object_type.clone()
+                            object_id: node.key.object_id.clone()
+                            relation: from_relation.clone()
+                        }
+                        if !visited.contains(nkey) {
+                            if depth >= g.max_depth {
+                                hit_depth_limit = true
+                            } else {
+                                if visited.len() >= g.max_visited {
+                                    return .BudgetExceeded(g.max_visited)
+                                }
+                                visited.insert(nkey.clone())
+                                let p = node.path.clone()
+                                p.push(.Implies {
+                                    object: EntityRef.new(node.key.object_type, node.key.object_id)
+                                    from_relation: from_relation.clone()
+                                })
+                                next.push(SearchNode { key: nkey, path: p })
+                            }
+                        }
+                    }
+                    .TupleToUserset { tupleset_relation, parent_type, computed_relation, .. } => {
+                        let pkey = SearchKey {
+                            tenant: tenant.clone()
+                            object_type: node.key.object_type.clone()
+                            object_id: node.key.object_id.clone()
+                            relation: tupleset_relation.clone()
+                        }
+                        let parent_tuples = g.tuple_index.lookup(pkey) ?? []
+                        for t in parent_tuples {
+                            work_used += 1
+                            if work_used > work_limit {
+                                return .BudgetExceeded(work_limit)
+                            }
+                            if t.subject.kind == parent_type
+                                && t.subject.id != "*"
+                                && t.subject_relation is .None
+                            {
+                                let nkey = SearchKey {
+                                    tenant: tenant.clone()
+                                    object_type: t.subject.kind.clone()
+                                    object_id: t.subject.id.clone()
+                                    relation: computed_relation.clone()
+                                }
+                                if !visited.contains(nkey) {
+                                    if depth >= g.max_depth {
+                                        hit_depth_limit = true
+                                    } else {
+                                        if visited.len() >= g.max_visited {
+                                            return .BudgetExceeded(g.max_visited)
+                                        }
+                                        visited.insert(nkey.clone())
+                                        let p = node.path.clone()
+                                        p.push(.TupleToUserset {
+                                            tupleset_relation: tupleset_relation.clone()
+                                            parent: t.subject.clone()
+                                            computed_relation: computed_relation.clone()
+                                        })
+                                        next.push(SearchNode { key: nkey, path: p })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        frontier = next
+        depth += 1
+    }
+
+    if hit_depth_limit {
+        return .DepthExceeded(g.max_depth)
+    }
+    .Denied
+}
+
+/// Evaluate whether `subject` has `relation` on `object` inside `tenant`,
+/// distinguishing `Allowed(steps)`, `Denied`, `DepthExceeded`, `BudgetExceeded`, and `InvalidQuery`.
+pub fn RebacGraph.check_explain(
+    g: RebacGraph,
+    tenant: str,
+    subject: EntityRef,
+    relation: str,
+    object: EntityRef,
+) -> RebacOutcome {
+    let work: u64 = 0
+    check_explain_with_budget(g, tenant, subject, relation, object, mut work, g.max_work)
+}
+
+/// Fail-closed boolean ReBAC check (only `.Allowed(_)` returns `true`).
+pub fn RebacGraph.check(
+    g: RebacGraph,
+    tenant: str,
+    subject: EntityRef,
+    relation: str,
+    object: EntityRef,
+) -> bool {
+    g.check_explain(tenant, subject, relation, object).is_allowed()
+}
+
+/// List all distinct `object.id`s of `object_kind` within `tenant` for which `subject` has `relation`.
+/// Charges every candidate examination AND traversal step against `g.max_work`, failing explicitly
+/// (`Error.InvalidRequest`, `Error.DepthExceeded`, `Error.BudgetExceeded`) rather than truncating.
+pub fn RebacGraph.list_objects(
+    g: RebacGraph,
+    tenant: str,
+    subject: EntityRef,
+    relation: str,
+    object_kind: str,
+) -> Vec<str> fails { Error } {
+    validate_concrete("tenant", tenant, 128)?
+    validate_concrete("subject.kind", subject.kind, 128)?
+    validate_concrete("subject.id", subject.id, 256)?
+    validate_concrete("relation", relation, 128)?
+    validate_concrete("object_kind", object_kind, 128)?
+
+    let tk = TenantKindKey { tenant: tenant.clone(), object_kind: object_kind.clone() }
+    let candidates = g.tenant_objects.lookup(tk) ?? []
+    let out: Vec<str> = []
+    let total_work: u64 = 0
+    for obj in candidates {
+        total_work += 1
+        if total_work > g.max_work {
+            fail .BudgetExceeded(g.max_work)
+        }
+        match check_explain_with_budget(g, tenant, subject, relation, obj, mut total_work, g.max_work) {
+            .Allowed(_) => out.push(obj.id.clone())
+            .Denied => {}
+            .DepthExceeded(d) => fail .DepthExceeded(d)
+            .BudgetExceeded(b) => fail .BudgetExceeded(b)
+            .InvalidQuery(msg) => fail .InvalidRequest(msg)
+        }
+    }
+    out
+}

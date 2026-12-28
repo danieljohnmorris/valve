@@ -1,0 +1,175 @@
+namespace valve
+
+/// Maximum CSV document size accepted by `load_csv` and emitted by `dump_csv` (4 MiB).
+pub const MAX_CSV_BYTES: u64 = 4_194_304
+/// Maximum number of non-comment records accepted in a single `load_csv` call.
+pub const MAX_CSV_RECORDS: u64 = 10_000
+/// Maximum byte length of a single CSV line.
+pub const MAX_CSV_LINE_BYTES: u64 = 4096
+
+/// Transactionally load strict Casbin-compatible CSV policy lines into `Enforcer`.
+///
+/// Supported record formats (blank lines and `#` comments are skipped):
+/// - `p, <subject>, <domain>, <object>, <action>, <allow|deny>` (all 6 fields required)
+/// - `g, <member>, <role>, <domain>` (all 4 fields required; `<role>` must start with `role:`)
+///
+/// **Strict atomicity:** Every parse, selector, role-namespace, collision-free ID, and capacity
+/// invariant is validated into staging buffers BEFORE any live state is mutated. The commit phase
+/// is infallible, guaranteeing `e` (including `next_csv_seq`) is unchanged on any error.
+pub fn load_csv(mut e: Enforcer, csv: str) -> u64 fails { Error } {
+    if csv.len() > MAX_CSV_BYTES {
+        fail .ParseError { line: 1, message: "CSV exceeds MAX_CSV_BYTES ($MAX_CSV_BYTES)" }
+    }
+    let staged_rules: Vec<PolicyRule> = []
+    let staged_ids = Set.new<str>()
+    let staged_roles: Vec<RoleLink> = []
+    let staged_role_set = Set.new<RoleLink>()
+    let seq = e.next_csv_seq
+    let record_count: u64 = 0
+
+    let lines = csv.lines()
+    for idx in 0..lines.len() {
+        let line_no = idx + 1
+        let raw_line = lines[idx]
+        if raw_line.len() > MAX_CSV_LINE_BYTES {
+            fail .ParseError { line: line_no, message: "line exceeds MAX_CSV_LINE_BYTES ($MAX_CSV_LINE_BYTES)" }
+        }
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        record_count += 1
+        if record_count > MAX_CSV_RECORDS {
+            fail .ParseError { line: line_no, message: "CSV exceeds MAX_CSV_RECORDS ($MAX_CSV_RECORDS)" }
+        }
+        let cols = trimmed.split(",")
+        let kind = cols[0].trim()
+        if kind == "p" {
+            if cols.len() != 6 {
+                fail .ParseError { line: line_no, message: "p record requires exactly 6 comma-separated fields (subject, domain, object, action, effect)" }
+            }
+            let sub = cols[1].trim()
+            let dom = cols[2].trim()
+            let obj = cols[3].trim()
+            let act = cols[4].trim()
+            let eff_raw = cols[5].trim()
+            let eff = Effect.parse(eff_raw) catch {
+                _ => fail .ParseError { line: line_no, message: "invalid effect '$eff_raw' (expected 'allow' or 'deny')" }
+            }
+            // Allocate a collision-safe CSV policy ID that does not collide with live or staged IDs.
+            let rid = "csv:$seq"
+            while e.rule_ids.contains(rid) || staged_ids.contains(rid) {
+                seq += 1
+                rid = "csv:$seq"
+            }
+            seq += 1
+            let rule = PolicyRule {
+                id: rid.clone()
+                subject: sub
+                domain: dom
+                object: obj
+                action: act
+                effect: eff
+                priority: 0
+                condition: .None
+            }
+            let _ = validate_policy_rule(rule) catch {
+                err => fail .ParseError { line: line_no, message: "$err" }
+            }
+            staged_ids.insert(rid)
+            staged_rules.push(rule)
+        } else if kind == "g" {
+            if cols.len() != 4 {
+                fail .ParseError { line: line_no, message: "g record requires exactly 4 comma-separated fields (member, role, domain)" }
+            }
+            let member = cols[1].trim()
+            let role = cols[2].trim()
+            let dom = cols[3].trim()
+            let _ = validate_role_link(member, role, dom) catch {
+                err => fail .ParseError { line: line_no, message: "$err" }
+            }
+            let link = RoleLink { member: member, role: role, domain: dom }
+            if !e.roles.link_set.contains(link) && !staged_role_set.contains(link) {
+                staged_role_set.insert(link.clone())
+                staged_roles.push(link)
+            }
+        } else {
+            fail .ParseError { line: line_no, message: "unknown record type '$kind' (expected 'p' or 'g')" }
+        }
+    }
+
+    // Validate capacity limits before any mutation begins.
+    if e.rules.len() + staged_rules.len() > MAX_POLICIES {
+        fail .BudgetExceeded(MAX_POLICIES)
+    }
+    if e.roles.len() + staged_roles.len() > MAX_ROLE_LINKS {
+        fail .BudgetExceeded(MAX_ROLE_LINKS)
+    }
+
+    // Infallible atomic commit: no operation below can fail.
+    let inserted: u64 = 0
+    for r in staged_rules {
+        insert_validated_policy(mut e, r)
+        inserted += 1
+    }
+    for link in staged_roles {
+        if insert_validated_link(mut e.roles, link) {
+            inserted += 1
+        }
+    }
+    e.next_csv_seq = seq
+    inserted
+}
+
+/// Policy interchange CSV serializer for basic ACL/RBAC policies (`CombineStrategy.DenyOverrides`,
+/// `condition == .None`, `priority == 0`).
+///
+/// Fails with `Error.UnsupportedExport` if the enforcer uses a non-default combining strategy,
+/// carries any ABAC condition or non-zero priority, or would exceed `MAX_CSV_BYTES`.
+/// Note: CSV is a policy interchange format (not a full enforcer snapshot — custom policy IDs
+/// and `RoleGraph` traversal limits are not encoded in CSV).
+pub fn dump_csv(e: Enforcer) -> str fails { Error } {
+    if e.strategy != .DenyOverrides {
+        fail .UnsupportedExport("CSV export only supports CombineStrategy.DenyOverrides")
+    }
+    let total_records = e.rules_view().len() + e.roles.links_view().len()
+    if total_records > MAX_CSV_RECORDS {
+        fail .UnsupportedExport("CSV export exceeds MAX_CSV_RECORDS ($MAX_CSV_RECORDS)")
+    }
+    let b = std.bytes.Bytes.new()
+    for r in e.rules_view() {
+        if r.condition is .Some(_) {
+            fail .UnsupportedExport("rule '${r.id}' has an ABAC condition that cannot be represented losslessly in CSV")
+        }
+        if r.priority != 0 {
+            fail .UnsupportedExport("rule '${r.id}' has non-zero priority (${r.priority}) that cannot be represented in CSV")
+        }
+        b.push_str("p, ")
+        b.push_str(r.subject)
+        b.push_str(", ")
+        b.push_str(r.domain)
+        b.push_str(", ")
+        b.push_str(r.object)
+        b.push_str(", ")
+        b.push_str(r.action)
+        b.push_str(", ")
+        b.push_str(r.effect.as_str())
+        b.push_byte(10)
+        if b.len() > MAX_CSV_BYTES {
+            fail .UnsupportedExport("CSV output exceeds MAX_CSV_BYTES ($MAX_CSV_BYTES)")
+        }
+    }
+    for link in e.roles.links_view() {
+        b.push_str("g, ")
+        b.push_str(link.member)
+        b.push_str(", ")
+        b.push_str(link.role)
+        b.push_str(", ")
+        b.push_str(link.domain)
+        b.push_byte(10)
+        if b.len() > MAX_CSV_BYTES {
+            fail .UnsupportedExport("CSV output exceeds MAX_CSV_BYTES ($MAX_CSV_BYTES)")
+        }
+    }
+    b.to_str() catch { _ => fail .UnsupportedExport("CSV output contained invalid UTF-8") }
+}

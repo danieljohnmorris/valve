@@ -1,0 +1,758 @@
+namespace valve
+
+test "matcher: exact, prefix wildcard, segment wildcard, :param, canonical paths, field-specific selectors, and glob" {
+    assert match_pattern("*", "anything")
+    assert !match_pattern("*", "")
+    assert match_pattern("/invoices/42", "/invoices/42")
+    assert !match_pattern("/invoices/42", "/invoices/43")
+
+    // Prefix wildcard /*
+    assert match_pattern("/api/v1/*", "/api/v1/users")
+    assert match_pattern("/api/v1/*", "/api/v1/users/42/profile")
+    assert !match_pattern("/api/v1/*", "/api/v1/")
+    assert !match_pattern("/api/v1/*", "/api/v2/users")
+    // H7: trailing /* must validate every remaining segment (reject empty/dot/backslash segments)
+    assert !match_pattern("/api/v1/*", "/api/v1/ok//bad")
+    assert !match_pattern("/api/v1/*", "/api/v1/ok/../secret")
+    assert !match_pattern("/api/v1/*", "/api/v1/ok/.")
+
+    // H6: canonical path enforcement rejects traversal, double slash, backslash, query, fragment
+    assert is_canonical_path("/")
+    assert is_canonical_path("/api/v1/users")
+    assert !is_canonical_path("/api/../secret")
+    assert !is_canonical_path("/api/./users")
+    assert !is_canonical_path("/api//users")
+    assert !is_canonical_path("/api/users\\admin")
+    assert !is_canonical_path("/api/users?admin=1")
+    assert !is_canonical_path("/api/users#frag")
+    assert !match_pattern("/api/v1/*", "/api/v1/users/../admin")
+    assert !match_pattern("/api/v1/users", "/api/v1/users?x=1")
+
+    // R2-M6: path pattern validation rejects malformed path patterns at install time
+    assert is_valid_path_pattern("/")
+    assert is_valid_path_pattern("/orgs/:org_id/members")
+    assert is_valid_path_pattern("/api/v1/*")
+    assert !is_valid_path_pattern("/api//users")
+    assert !is_valid_path_pattern("/api/../secret")
+    assert !is_valid_path_pattern("/api/v*1/users")
+    assert !is_valid_path_pattern("/api/:/users")
+
+    // Segment wildcard & :param
+    assert match_object("/orgs/:org_id/members", "/orgs/acme/members")
+    assert !match_object("/orgs/:org_id/members", "/orgs//members")
+    assert !match_object("/orgs/:org_id/members", "/orgs/acme/sub/members")
+    assert match_object("/orgs/*/members", "/orgs/acme/members")
+    // R2-H3: opaque non-path object uses exact literal match (no glob interpretation)
+    assert match_object("invoice_42", "invoice_42")
+    assert !match_object("invoice_42", "invoice_43")
+
+    // Action globs & M1 (star-before-literal handling when value contains '*')
+    assert match_action("read:*", "read:invoices")
+    assert match_action("read:*", "read:")
+    assert !match_action("read:*", "write:invoices")
+    assert match_action("a*b*c", "axxxbyyyc")
+    assert match_action("*a", "*ba")
+}
+
+test "multi-tenant RBAC: tenant isolation, role namespace separation (R2-H2), and role_chain_explain (R2-L2)" {
+    let e = Enforcer.new()
+    // Hierarchy in org_1: alice -> role:admin -> role:editor -> role:viewer
+    assert e.add_role("alice", "role:admin", "org_1")?
+    assert e.add_role("role:admin", "role:editor", "org_1")?
+    assert e.add_role("role:editor", "role:viewer", "org_1")?
+    // In org_2, alice is only role:viewer.
+    assert e.add_role("alice", "role:viewer", "org_2")?
+
+    // R2-H2: role target WITHOUT `role:` prefix MUST be rejected!
+    let bad_role = try { e.add_role("alice", "admin", "org_1")? }
+    assert bad_role is .Err(.InvalidPolicy(_))
+
+    // R2-H2: role policy does NOT match a concrete principal; principal policy does NOT match a role.
+    e.add_policy(PolicyRule.allow("p1", PolicyTarget {
+        subject: "role:editor"
+        domain: "org_1"
+        object: "/docs/*"
+        action: "write"
+    }))?
+    e.add_policy(PolicyRule.allow("p2", PolicyTarget {
+        subject: "role:viewer"
+        domain: "*"
+        object: "/docs/*"
+        action: "read"
+    }))?
+
+    // Alice can write in org_1 via transitive chain alice -> role:admin -> role:editor.
+    let d1 = e.enforce_explain(Request.of(PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/docs/spec"
+        action: "write"
+    }))
+    assert d1.allowed
+    assert d1.matched_rule_id == .Some("p1")
+    assert d1.role_chain == ["alice", "role:admin", "role:editor"]
+    assert e.roles.role_chain_explain("alice", "role:editor", "org_1") == .Found(["alice", "role:admin", "role:editor"])
+    assert e.roles.role_chain_explain("alice", "role:missing", "org_1") == .NotFound
+
+    // Tenant isolation: Alice CANNOT write in org_2!
+    let d2 = e.enforce_explain(Request.of(PolicyTarget {
+        subject: "alice"
+        domain: "org_2"
+        object: "/docs/spec"
+        action: "write"
+    }))
+    assert !d2.allowed
+
+    // Alice CAN read in org_2 via wildcard-domain viewer policy.
+    assert e.enforce(Request.of(PolicyTarget {
+        subject: "alice"
+        domain: "org_2"
+        object: "/docs/spec"
+        action: "read"
+    }))
+    // Tenant isolation: Alice CANNOT read in org_3 (no role there).
+    assert !e.enforce(Request.of(PolicyTarget {
+        subject: "alice"
+        domain: "org_3"
+        object: "/docs/spec"
+        action: "read"
+    }))
+}
+
+test "combining strategies: DenyOverrides, AllowOverrides, PriorityOrder, and indeterminate Deny" {
+    // 1. DenyOverrides
+    let e_deny = Enforcer.new()
+    assert e_deny.add_role("alice", "role:superadmin", "org_1")?
+    e_deny.add_policy(PolicyRule.allow("allow-all", PolicyTarget {
+        subject: "role:superadmin"
+        domain: "org_1"
+        object: "/billing/*"
+        action: "*"
+    }))?
+    e_deny.add_policy(PolicyRule.deny("deny-delete", PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/billing/*"
+        action: "delete"
+    }))?
+    assert e_deny.enforce(Request.of(PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/billing/inv-1"
+        action: "read"
+    }))
+    let d = e_deny.enforce_explain(Request.of(PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/billing/inv-1"
+        action: "delete"
+    }))
+    assert !d.allowed
+    assert d.effect == .Some(.Deny)
+    assert d.matched_rule_id == .Some("deny-delete")
+
+    // 2. AllowOverrides: unconditional Allow beats unconditional Deny,
+    //    but indeterminate conditional Deny STILL fails closed!
+    let e_allow = Enforcer.with_strategy(.AllowOverrides)
+    e_allow.add_policy(PolicyRule.deny("deny-doc", PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/docs/1"
+        action: "read"
+    }))?
+    e_allow.add_policy(PolicyRule.allow("allow-doc", PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/docs/1"
+        action: "read"
+    }))?
+    assert e_allow.enforce(Request.of(PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/docs/1"
+        action: "read"
+    }))
+    let d_allow = e_allow.enforce_explain(Request.of(PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/docs/1"
+        action: "read"
+    }))
+    assert d_allow.allowed
+    assert d_allow.matched_rule_id == .Some("allow-doc")
+
+    // Adding an indeterminate conditional Deny fails closed even under AllowOverrides!
+    e_allow.add_policy(PolicyRule {
+        id: "deny-if-unverified"
+        subject: "alice"
+        domain: "org_1"
+        object: "/docs/1"
+        action: "read"
+        effect: .Deny
+        priority: 0
+        condition: .Some(.Eq(.Env("mfa"), .Lit(.Bool(false))))
+    })?
+    assert !e_allow.enforce(Request.of(PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/docs/1"
+        action: "read"
+    }))
+
+    // 3. PriorityOrder: ascending priority wins; ties preserve insertion order
+    let e_prio = Enforcer.with_strategy(.PriorityOrder)
+    e_prio.add_policy(PolicyRule {
+        id: "deny-default"
+        subject: "alice"
+        domain: "org_1"
+        object: "/secret/*"
+        action: "read"
+        effect: .Deny
+        priority: 100
+        condition: .None
+    })?
+    e_prio.add_policy(PolicyRule {
+        id: "allow-override"
+        subject: "alice"
+        domain: "org_1"
+        object: "/secret/public-note"
+        action: "read"
+        effect: .Allow
+        priority: 10
+        condition: .None
+    })?
+    assert e_prio.enforce(Request.of(PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/secret/public-note"
+        action: "read"
+    }))
+    assert !e_prio.enforce(Request.of(PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/secret/private-note"
+        action: "read"
+    }))
+}
+
+test "RBAC cycle safety, H4 depth exhaustion, and R2-H4 edge-work budget exhaustion" {
+    let e = Enforcer.new()
+    assert e.add_role("alice", "role:a", "org_1")?
+    assert e.add_role("role:a", "role:b", "org_1")?
+    assert e.add_role("role:b", "role:c", "org_1")?
+    assert e.add_role("role:c", "role:a", "org_1")? // true cycle!
+    e.add_policy(PolicyRule.allow("p-c", PolicyTarget {
+        subject: "role:c"
+        domain: "org_1"
+        object: "/data"
+        action: "read"
+    }))?
+    assert e.enforce(Request.of(PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/data"
+        action: "read"
+    }))
+    assert !e.enforce(Request.of(PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/other"
+        action: "write"
+    }))
+
+    // H4: role chain exceeding max_depth fails closed so an inherited Deny at depth 3 is never dropped.
+    let bounded = Enforcer.new()
+    bounded.roles = RoleGraph.with_limits(2, 100)?
+    assert bounded.add_role("alice", "role:r1", "org_1")?
+    assert bounded.add_role("role:r1", "role:r2", "org_1")?
+    assert bounded.add_role("role:r2", "role:suspended", "org_1")? // depth 3 > max_depth 2
+    bounded.add_policy(PolicyRule.allow("allow-r1", PolicyTarget {
+        subject: "role:r1"
+        domain: "org_1"
+        object: "/vault"
+        action: "read"
+    }))?
+    bounded.add_policy(PolicyRule.deny("deny-suspended", PolicyTarget {
+        subject: "role:suspended"
+        domain: "org_1"
+        object: "/vault"
+        action: "read"
+    }))?
+    assert !bounded.enforce(Request.of(PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/vault"
+        action: "read"
+    }))
+    assert bounded.roles.role_chain_explain("alice", "role:suspended", "org_1") == .DepthExceeded(2)
+
+    // R2-H4: edge-work budget exhaustion fails closed.
+    let tight_work = Enforcer.new()
+    tight_work.roles = RoleGraph.with_work_limits(10, 100, 2)?
+    assert tight_work.add_role("alice", "role:r1", "org_1")?
+    assert tight_work.add_role("alice", "role:r2", "org_1")?
+    assert tight_work.add_role("alice", "role:r3", "org_1")? // 3rd edge > max_edges 2
+    tight_work.add_policy(PolicyRule.allow("allow-r1", PolicyTarget {
+        subject: "role:r1"
+        domain: "org_1"
+        object: "/vault"
+        action: "read"
+    }))?
+    assert !tight_work.enforce(Request.of(PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/vault"
+        action: "read"
+    }))
+}
+
+test "ABAC three-valued semantics: H1 Not(Indeterminate), H2 Neq mismatch, H3 conditional Deny, R2-M3 payload bounds" {
+    let e = Enforcer.new()
+    let cond = Predicate.And([
+        .Eq(.Resource("owner_id"), .Subject("id")),
+        .Neq(.Resource("locked"), .Lit(.Bool(true))),
+        .Lt(.Env("hour"), .Lit(.Int(18))),
+    ])
+    e.add_policy(PolicyRule {
+        id: "owner-edit"
+        subject: "*"
+        domain: "org_1"
+        object: "/docs/:id"
+        action: "edit"
+        effect: .Allow
+        priority: 0
+        condition: .Some(cond)
+    })?
+    e.add_policy(PolicyRule {
+        id: "collab-edit"
+        subject: "*"
+        domain: "org_1"
+        object: "/docs/:id"
+        action: "edit"
+        effect: .Allow
+        priority: 0
+        condition: .Some(.Contains { list_ref: .Resource("collaborators"), item_ref: .Subject("id") })
+    })?
+
+    let req_ok = Request {
+        subject: "alice"
+        domain: "org_1"
+        object: "/docs/42"
+        action: "edit"
+        subject_attrs: AttrBag.new().with_str("id", "u_1")
+        resource_attrs: AttrBag.new().with_str("owner_id", "u_1").with_bool("locked", false)
+        env_attrs: AttrBag.new().with_int("hour", 14)
+    }
+    assert e.enforce(req_ok)
+
+    let req_late = Request {
+        subject: "alice"
+        domain: "org_1"
+        object: "/docs/42"
+        action: "edit"
+        subject_attrs: AttrBag.new().with_str("id", "u_1")
+        resource_attrs: AttrBag.new().with_str("owner_id", "u_1").with_bool("locked", false)
+        env_attrs: AttrBag.new().with_int("hour", 20)
+    }
+    assert !e.enforce(req_late)
+
+    // Missing attributes -> fail closed (denied)
+    assert !e.enforce(Request.of(PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/docs/42"
+        action: "edit"
+    }))
+
+    // Collaborator list match -> allowed even though owner-edit's attrs are absent
+    let req_collab = Request {
+        subject: "bob"
+        domain: "org_1"
+        object: "/docs/42"
+        action: "edit"
+        subject_attrs: AttrBag.new().with_str("id", "u_2")
+        resource_attrs: AttrBag.new().with_list("collaborators", ["u_2", "u_3"])
+        env_attrs: AttrBag.new()
+    }
+    assert e.enforce(req_collab)
+
+    // H1: Not(missing attr) -> Indeterminate
+    assert eval_predicate(
+        .Not(.Eq(.Subject("banned"), .Lit(.Bool(true)))),
+        AttrBag.new(),
+        AttrBag.new(),
+        AttrBag.new(),
+    ) == .Indeterminate
+
+    // H2: Neq across incompatible variants -> Indeterminate
+    assert eval_predicate(
+        .Neq(.Subject("clearance"), .Lit(.Int(5))),
+        AttrBag.new().with_str("clearance", "5"),
+        AttrBag.new(),
+        AttrBag.new(),
+    ) == .Indeterminate
+
+    // R2-M3: Oversized StrList (> MAX_ATTR_LIST_LEN = 256) fails closed as Indeterminate
+    let huge_list: Vec<str> = []
+    for _ in 0..260 {
+        huge_list.push("u_2")
+    }
+    assert eval_predicate(
+        .Contains { list_ref: .Resource("collaborators"), item_ref: .Subject("id") },
+        AttrBag.new().with_str("id", "u_2"),
+        AttrBag.new().with_list("collaborators", huge_list),
+        AttrBag.new(),
+    ) == .Indeterminate
+
+    // H3: Conditional Deny with missing attribute MUST fail closed even when an unconditional Allow matches!
+    let e_deny = Enforcer.new()
+    e_deny.add_policy(PolicyRule.allow("allow-all", PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/export"
+        action: "run"
+    }))?
+    e_deny.add_policy(PolicyRule {
+        id: "deny-unverified"
+        subject: "alice"
+        domain: "org_1"
+        object: "/export"
+        action: "run"
+        effect: .Deny
+        priority: 0
+        condition: .Some(.Eq(.Env("mfa_verified"), .Lit(.Bool(false))))
+    })?
+    assert !e_deny.enforce(Request.of(PolicyTarget {
+        subject: "alice"
+        domain: "org_1"
+        object: "/export"
+        action: "run"
+    }))
+    let verified_req = Request {
+        subject: "alice"
+        domain: "org_1"
+        object: "/export"
+        action: "run"
+        subject_attrs: AttrBag.new()
+        resource_attrs: AttrBag.new()
+        env_attrs: AttrBag.new().with_bool("mfa_verified", true)
+    }
+    assert e_deny.enforce(verified_req)
+}
+
+test "H5 + H8 + R2-M6: reject reserved role: prefix, wildcard sentinels, and malformed policy patterns" {
+    let e = Enforcer.new()
+    e.add_policy(PolicyRule.allow("admin-all", PolicyTarget {
+        subject: "role:admin"
+        domain: "org_1"
+        object: "/admin/*"
+        action: "*"
+    }))?
+    e.add_policy(PolicyRule.allow("any-read", PolicyTarget {
+        subject: "*"
+        domain: "*"
+        object: "/public/*"
+        action: "read"
+    }))?
+
+    // R2-M6: Invalid path pattern rejected at install time!
+    let bad_path_policy = try {
+        e.add_policy(PolicyRule.deny("bad-deny", PolicyTarget {
+            subject: "alice"
+            domain: "org_1"
+            object: "/admin/../secret"
+            action: "read"
+        }))?
+    }
+    assert bad_path_policy is .Err(.InvalidPolicy(_))
+
+    // H5: Concrete subject cannot impersonate "role:admin"
+    assert !e.enforce(Request.of(PolicyTarget {
+        subject: "role:admin"
+        domain: "org_1"
+        object: "/admin/panel"
+        action: "read"
+    }))
+    // H8: Wildcard "*" and non-canonical paths in concrete request fields must be rejected
+    assert !e.enforce(Request.of(PolicyTarget { subject: "*", domain: "org_1", object: "/public/doc", action: "read" }))
+    assert !e.enforce(Request.of(PolicyTarget { subject: "alice", domain: "*", object: "/public/doc", action: "read" }))
+    assert !e.enforce(Request.of(PolicyTarget { subject: "alice", domain: "org_1", object: "/public/../admin/panel", action: "read" }))
+    assert !e.enforce(Request.of(PolicyTarget { subject: "alice", domain: "org_1", object: "/public/doc", action: "*" }))
+}
+
+test "Zanzibar ReBAC: tenant isolation (H9), wildcard invariants (R2-M2), true cycles, DepthExceeded, and fallible list_objects (R2-M4)" {
+    let g = RebacGraph.new()
+    let alice = EntityRef.new("user", "alice")
+    let bob = EntityRef.new("user", "bob")
+    let charlie = EntityRef.new("user", "charlie")
+    let team_eng = EntityRef.new("team", "eng")
+    let folder_specs = EntityRef.new("folder", "specs")
+    let doc42 = EntityRef.new("doc", "42")
+    let doc99 = EntityRef.new("doc", "99")
+
+    assert g.add_rule(.Implies { object_type: "doc", from_relation: "owner", grants_relation: "editor" })?
+    assert g.add_rule(.Implies { object_type: "doc", from_relation: "editor", grants_relation: "viewer" })?
+    let ttu = RelationRule.TupleToUserset {
+        object_type: "doc"
+        relation: "editor"
+        tupleset_relation: "parent"
+        parent_type: "folder"
+        computed_relation: "editor"
+    }
+    assert g.add_rule(ttu)?
+
+    assert g.add_tuple(Tuple.direct("acme", team_eng, "member", alice))?
+    assert g.add_tuple(Tuple.userset("acme", folder_specs, "editor", team_eng, "member"))?
+    assert g.add_tuple(Tuple.direct("acme", doc42, "parent", folder_specs))?
+    assert g.add_tuple(Tuple.direct("acme", doc99, "owner", bob))?
+
+    // Transitive access + structured ProofStep path (R2-L1)
+    let outcome = g.check_explain("acme", alice, "viewer", doc42)
+    assert outcome.is_allowed()
+    match outcome {
+        .Allowed(steps) => assert steps.len() == 5
+        _ => assert false
+    }
+
+    // H9: Tenant isolation — identical IDs in tenant "other_corp" are isolated.
+    assert g.check_explain("other_corp", alice, "viewer", doc42) == .Denied
+    assert g.list_objects("acme", alice, "viewer", "doc")? == ["42"]
+    assert g.list_objects("other_corp", alice, "viewer", "doc")?.is_empty()
+
+    // R2-M2: Wildcard subject "*" rejected by default and NEVER allowed on userset tuples.
+    let wild_default = try { g.add_tuple(Tuple.direct("acme", doc99, "viewer", EntityRef.new("user", "*")))? }
+    assert wild_default is .Err(.InvalidTuple(_))
+
+    g.set_public_wildcards(true)?
+    let wild_userset = try { g.add_tuple(Tuple.userset("acme", doc99, "viewer", EntityRef.new("team", "*"), "member"))? }
+    assert wild_userset is .Err(.InvalidTuple(_))
+
+    let pub_tuple = Tuple.direct("acme", doc99, "viewer", EntityRef.new("user", "*"))
+    assert g.add_tuple(pub_tuple)?
+    assert g.check("acme", charlie, "viewer", doc99)
+    // Cannot disable public wildcards while a wildcard tuple is still active!
+    let disable_blocked = try { g.set_public_wildcards(false)? }
+    assert disable_blocked is .Err(.InvalidTuple(_))
+    assert g.remove_tuple(pub_tuple)
+    g.set_public_wildcards(false)?
+
+    // L3: remove_rule revokes the TupleToUserset rewrite cleanly.
+    assert g.remove_rule(ttu)
+    assert !g.check("acme", alice, "viewer", doc42)
+
+    // True cycle safety: folder:a#parent@folder:b and folder:b#parent@folder:a terminates as Denied.
+    let cyc = RebacGraph.new()
+    assert cyc.add_rule(.TupleToUserset {
+        object_type: "folder"
+        relation: "editor"
+        tupleset_relation: "parent"
+        parent_type: "folder"
+        computed_relation: "editor"
+    })?
+    assert cyc.add_tuple(Tuple.direct("acme", EntityRef.new("folder", "a"), "parent", EntityRef.new("folder", "b")))?
+    assert cyc.add_tuple(Tuple.direct("acme", EntityRef.new("folder", "b"), "parent", EntityRef.new("folder", "a")))?
+    assert cyc.check_explain("acme", charlie, "editor", EntityRef.new("folder", "a")) == .Denied
+
+    // M9 + R2-M4: DepthExceeded is distinct from Denied, and list_objects fails explicitly instead of truncating!
+    let small = RebacGraph.with_limits(1, 100)?
+    assert small.add_rule(.Implies { object_type: "doc", from_relation: "owner", grants_relation: "editor" })?
+    assert small.add_rule(.Implies { object_type: "doc", from_relation: "editor", grants_relation: "viewer" })?
+    assert small.add_tuple(Tuple.direct("acme", doc42, "owner", alice))?
+    assert small.check_explain("acme", alice, "viewer", doc42) == .DepthExceeded(1)
+    let list_err = try { small.list_objects("acme", alice, "viewer", "doc")? }
+    assert list_err is .Err(.DepthExceeded(1))
+}
+
+test "CSV codec: round-trip, C1/R2-M1 export guards, C2 delimiter/newline rejection, R2-H1 true atomicity" {
+    let csv = """
+# Policies
+p, role:admin, org_1, /api/*, *, allow
+p, alice, org_1, /api/danger, delete, deny
+g, alice, role:admin, org_1
+"""
+    let e1 = Enforcer.new()
+    assert load_csv(mut e1, csv)? == 3
+    assert e1.enforce(Request.of(PolicyTarget { subject: "alice", domain: "org_1", object: "/api/users", action: "read" }))
+    assert !e1.enforce(Request.of(PolicyTarget { subject: "alice", domain: "org_1", object: "/api/danger", action: "delete" }))
+
+    // Dump and reload into a fresh Enforcer -> identical decisions.
+    let dumped = dump_csv(e1)?
+    let e2 = Enforcer.new()
+    assert load_csv(mut e2, dumped)? == 3
+    assert e2.enforce(Request.of(PolicyTarget { subject: "alice", domain: "org_1", object: "/api/users", action: "read" }))
+    assert !e2.enforce(Request.of(PolicyTarget { subject: "alice", domain: "org_1", object: "/api/danger", action: "delete" }))
+
+    // C1 + R2-M1: dump_csv MUST reject ABAC conditions, non-zero priority, AND non-default strategy.
+    let e_abac = Enforcer.new()
+    e_abac.add_policy(PolicyRule {
+        id: "cond-rule"
+        subject: "alice"
+        domain: "org_1"
+        object: "/docs/*"
+        action: "read"
+        effect: .Allow
+        priority: 0
+        condition: .Some(.Eq(.Subject("tier"), .Lit(.Str("pro"))))
+    })?
+    assert (try { dump_csv(e_abac)? }) is .Err(.UnsupportedExport(_))
+
+    let e_prio = Enforcer.new()
+    e_prio.add_policy(PolicyRule {
+        id: "prio-rule"
+        subject: "alice"
+        domain: "org_1"
+        object: "/docs/*"
+        action: "read"
+        effect: .Allow
+        priority: 5
+        condition: .None
+    })?
+    assert (try { dump_csv(e_prio)? }) is .Err(.UnsupportedExport(_))
+
+    let e_strat = Enforcer.with_strategy(.AllowOverrides)
+    assert (try { dump_csv(e_strat)? }) is .Err(.UnsupportedExport(_))
+
+    // C2: Commas AND newlines in identifiers are rejected at add_policy time.
+    assert (try {
+        e1.add_policy(PolicyRule.allow("bad-comma", PolicyTarget {
+            subject: "alice, org_1"
+            domain: "org_1"
+            object: "/a"
+            action: "read"
+        }))?
+    }) is .Err(.InvalidPolicy(_))
+    assert (try {
+        e1.add_policy(PolicyRule.allow("bad-nl", PolicyTarget {
+            subject: "alice\nbob"
+            domain: "org_1"
+            object: "/a"
+            action: "read"
+        }))?
+    }) is .Err(.InvalidPolicy(_))
+
+    // R2-H1: Collision-safe CSV ID allocation when programmatic rule already owns "csv:1"
+    let e_coll = Enforcer.new()
+    e_coll.add_policy(PolicyRule.allow("csv:1", PolicyTarget {
+        subject: "bob"
+        domain: "org_1"
+        object: "/existing"
+        action: "read"
+    }))?
+    assert load_csv(mut e_coll, "p, alice, org_1, /new, read, allow\n")? == 1
+    assert e_coll.rule_count() == 2
+
+    // R2-H1: Strict atomicity — failing on line 2 (invalid role namespace) leaves Enforcer state equal to snapshot!
+    let e_atomic = Enforcer.new()
+    e_atomic.add_policy(PolicyRule.allow("pre", PolicyTarget {
+        subject: "bob"
+        domain: "org_1"
+        object: "/pre"
+        action: "read"
+    }))?
+    let snapshot = e_atomic.clone()
+    let bad_doc = """
+p, alice, org_1, /ok, read, allow
+g, alice, non_prefixed_role, org_1
+"""
+    assert (try { load_csv(mut e_atomic, bad_doc)? }) is .Err(.ParseError { line: 2, .. })
+    assert e_atomic == snapshot
+}
+
+test "batch_enforce and fail-closed on empty/invalid request fields" {
+    let e = Enforcer.new()
+    e.add_policy(PolicyRule.allow("r1", PolicyTarget {
+        subject: "*"
+        domain: "*"
+        object: "*"
+        action: "*"
+    }))?
+    let results = e.batch_enforce([
+        Request.of(PolicyTarget { subject: "alice", domain: "org_1", object: "/a", action: "read" }),
+        Request.of(PolicyTarget { subject: "", domain: "org_1", object: "/a", action: "read" }),
+        Request.of(PolicyTarget { subject: "alice", domain: "", object: "/a", action: "read" }),
+        Request.of(PolicyTarget { subject: "alice", domain: "org_1", object: "", action: "read" }),
+        Request.of(PolicyTarget { subject: "alice", domain: "org_1", object: "/a", action: "" }),
+    ])
+    assert results == [true, false, false, false, false]
+}
+
+test "R3-H1 + R3-H2: graph deletion reclaims index state and RBAC work budgets are domain-isolated" {
+    // R3-H1: RoleGraph add + remove restores exact structural equality to RoleGraph.new()!
+    let rg = RoleGraph.new()
+    assert rg.add_link("alice", "role:admin", "org_1")?
+    assert rg.add_link("alice", "role:viewer", "org_2")?
+    assert rg.remove_link("alice", "role:admin", "org_1")
+    assert rg.remove_link("alice", "role:viewer", "org_2")
+    assert rg == RoleGraph.new()
+
+    // R3-H1: RebacGraph add + remove of tuples and rules restores exact structural equality to RebacGraph.new()!
+    let g = RebacGraph.new()
+    let t1 = Tuple.direct("acme", EntityRef.new("doc", "1"), "owner", EntityRef.new("user", "alice"))
+    let r1 = RelationRule.Implies { object_type: "doc", from_relation: "owner", grants_relation: "viewer" }
+    assert g.add_tuple(t1)?
+    assert g.add_rule(r1)?
+    assert g.remove_tuple(t1)
+    assert g.remove_rule(r1)
+    assert g == RebacGraph.new()
+
+    // R3-H2: Unrelated tenant role links in org_2 NEVER consume edge budget for org_1!
+    let e = Enforcer.new()
+    e.roles = RoleGraph.with_work_limits(8, 64, 2)?
+    assert e.add_role("alice", "role:editor", "org_1")?
+    // Add 5 links for alice in unrelated tenant org_2 (exceeds max_edges = 2 if not domain-isolated!)
+    assert e.add_role("alice", "role:r1", "org_2")?
+    assert e.add_role("alice", "role:r2", "org_2")?
+    assert e.add_role("alice", "role:r3", "org_2")?
+    assert e.add_role("alice", "role:r4", "org_2")?
+    assert e.add_role("alice", "role:r5", "org_2")?
+    e.add_policy(PolicyRule.allow("p1", PolicyTarget {
+        subject: "role:editor"
+        domain: "org_1"
+        object: "/docs/*"
+        action: "write"
+    }))?
+    // org_1 only examines 1 edge -> ALLOWED!
+    assert e.enforce(Request.of(PolicyTarget { subject: "alice", domain: "org_1", object: "/docs/a", action: "write" }))
+    assert e.enforce_explain(Request.of(PolicyTarget { subject: "alice", domain: "org_1", object: "/docs/a", action: "write" })).allowed
+    // org_2 exceeds max_edges = 2 -> FAILS CLOSED!
+    assert !e.enforce(Request.of(PolicyTarget { subject: "alice", domain: "org_2", object: "/docs/a", action: "write" }))
+}
+
+test "R3-M1 + R3-M2 + R3-M4: checked AttrBag builders, standalone ABAC step limit, list_objects candidate budget, and exact ProofStep" {
+    // R3-M4: Checked AttrBag builders reject empty keys and oversized lists BEFORE cloning.
+    let bad_key = try { AttrBag.new().try_with_str("", "v")? }
+    assert bad_key is .Err(.InvalidRequest(_))
+    let big_list: Vec<str> = []
+    for _ in 0..260 {
+        big_list.push("x")
+    }
+    let bad_list = try { AttrBag.new().try_with_list("items", big_list)? }
+    assert bad_list is .Err(.InvalidRequest(_))
+    let ok_bag = AttrBag.new().try_with_str("k", "v")?.try_with_int("n", 7)?.try_with_bool("ok", true)?
+    assert ok_bag.len() == 3
+
+    // R3-M1: Standalone eval_predicate terminates immediately on step exhaustion inside And.
+    let many_preds: Vec<Predicate> = []
+    for _ in 0..600 {
+        many_preds.push(.Eq(.Lit(.Int(1)), .Lit(.Int(1))))
+    }
+    assert eval_predicate(.And(many_preds), AttrBag.new(), AttrBag.new(), AttrBag.new()) == .Indeterminate
+
+    // R3-M2: list_objects charges every candidate against max_work and fails with BudgetExceeded.
+    let tight = RebacGraph.with_work_limits(8, 64, 2)?
+    assert tight.add_tuple(Tuple.direct("acme", EntityRef.new("doc", "1"), "owner", EntityRef.new("user", "bob")))?
+    assert tight.add_tuple(Tuple.direct("acme", EntityRef.new("doc", "2"), "owner", EntityRef.new("user", "bob")))?
+    assert tight.add_tuple(Tuple.direct("acme", EntityRef.new("doc", "3"), "owner", EntityRef.new("user", "bob")))?
+    let list_res = try { tight.list_objects("acme", EntityRef.new("user", "alice"), "viewer", "doc")? }
+    assert list_res is .Err(.BudgetExceeded(2))
+
+    // Exact ProofStep contents assertion (not just length).
+    let g = RebacGraph.new()
+    let doc1 = EntityRef.new("doc", "1")
+    let alice = EntityRef.new("user", "alice")
+    assert g.add_tuple(Tuple.direct("acme", doc1, "viewer", alice))?
+    assert g.check_explain("acme", alice, "viewer", doc1) == .Allowed([
+        .Target { object: doc1, relation: "viewer" },
+        .Direct { subject: alice, is_public_wildcard: false },
+    ])
+}

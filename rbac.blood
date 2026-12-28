@@ -1,0 +1,314 @@
+namespace valve
+
+/// Default maximum transitive role inheritance depth.
+pub const DEFAULT_MAX_ROLE_DEPTH: u64 = 32
+/// Default maximum distinct nodes visited (starting subject plus inherited roles) during one RBAC closure.
+pub const DEFAULT_MAX_ROLE_VISITED: u64 = 1024
+/// Default maximum edges examined during one RBAC closure (bounds total work, not just state count).
+pub const DEFAULT_MAX_ROLE_EDGES: u64 = 4096
+/// Maximum total stored role links per `RoleGraph`.
+pub const MAX_ROLE_LINKS: u64 = 100_000
+
+/// A directed role assignment: `member` (principal or parent role) inherits `role` (`role:<name>`)
+/// inside `domain` (`"*"` = global).
+@derive(Eq, Hash, Show)
+pub struct RoleLink {
+    pub member: str,
+    pub role: str,
+    pub domain: str,
+}
+
+/// Domain-isolated adjacency key so unrelated tenants never share RBAC traversal work.
+@derive(Eq, Hash, Show)
+priv struct AdjKey {
+    pub member: str,
+    pub domain: str,
+}
+
+/// Explicit outcome of `RoleGraph.role_chain_explain` (distinguishes absence from limit exhaustion).
+@derive(Eq, Show)
+pub enum RoleChainOutcome {
+    Found(Vec<str>),
+    NotFound,
+    DepthExceeded(u64),
+    BudgetExceeded(u64),
+}
+
+/// Domain-indexed, multi-tenant role hierarchy store with cycle-safe, work-bounded iterative BFS.
+/// Fails closed with `Error.DepthExceeded` or `Error.BudgetExceeded` if role closure would
+/// be truncated (preventing silent omission of inherited `Deny` policies).
+@derive(Eq, Show)
+pub struct RoleGraph {
+    priv links: Vec<RoleLink>,
+    priv link_set: Set<RoleLink>,
+    priv adj: Map<AdjKey, Vec<RoleLink>>,
+    priv max_depth: u64,
+    priv max_visited: u64,
+    priv max_edges: u64,
+}
+
+pub fn RoleGraph.new() -> RoleGraph {
+    RoleGraph {
+        links: []
+        link_set: Set.new<RoleLink>()
+        adj: Map.new<AdjKey, Vec<RoleLink>>()
+        max_depth: DEFAULT_MAX_ROLE_DEPTH
+        max_visited: DEFAULT_MAX_ROLE_VISITED
+        max_edges: DEFAULT_MAX_ROLE_EDGES
+    }
+}
+
+pub fn RoleGraph.with_limits(max_depth: u64, max_visited: u64) -> RoleGraph fails { Error } {
+    RoleGraph.with_work_limits(max_depth, max_visited, DEFAULT_MAX_ROLE_EDGES)?
+}
+
+pub fn RoleGraph.with_work_limits(max_depth: u64, max_visited: u64, max_edges: u64) -> RoleGraph fails { Error } {
+    if max_depth == 0 || max_depth > 256 {
+        fail .InvalidPolicy("max_depth must be in 1..=256")
+    }
+    if max_visited == 0 || max_visited > 100_000 {
+        fail .InvalidPolicy("max_visited must be in 1..=100000")
+    }
+    if max_edges == 0 || max_edges > 1_000_000 {
+        fail .InvalidPolicy("max_edges must be in 1..=1000000")
+    }
+    RoleGraph {
+        links: []
+        link_set: Set.new<RoleLink>()
+        adj: Map.new<AdjKey, Vec<RoleLink>>()
+        max_depth: max_depth
+        max_visited: max_visited
+        max_edges: max_edges
+    }
+}
+
+pub fn RoleGraph.len(g: RoleGraph) -> u64 {
+    g.links.len()
+}
+
+pub fn RoleGraph.links_view(g: RoleGraph) -> [RoleLink] {
+    g.links.view_of()
+}
+
+/// Validate a role link before insertion (shared by `add_link` and atomic `load_csv`).
+priv fn validate_role_link(member: str, role: str, domain: str) fails { Error } {
+    validate_role_ident("role", role)?
+    if member.starts_with(ROLE_PREFIX) {
+        validate_role_ident("member", member)?
+    } else {
+        validate_principal_ident("member", member)?
+    }
+    validate_domain_selector(domain)?
+}
+
+/// Infallible insert of a pre-validated role link (used by `add_link` and atomic `load_csv` commit).
+priv fn insert_validated_link(mut g: RoleGraph, link: RoleLink) -> bool {
+    if g.link_set.contains(link) {
+        return false
+    }
+    g.link_set.insert(link.clone())
+    g.links.push(link.clone())
+    let akey = AdjKey { member: link.member.clone(), domain: link.domain.clone() }
+    let bucket = g.adj.lookup(akey) ?? []
+    bucket.push(link.clone())
+    g.adj.insert(akey, bucket)
+    true
+}
+
+/// Add a role link (`member -> role` in `domain`). O(1) duplicate check; idempotent if already present.
+/// Requires `role` to use the reserved `role:` namespace.
+pub fn RoleGraph.add_link(mut g: RoleGraph, member: str, role: str, domain: str) -> bool fails { Error } {
+    validate_role_link(member, role, domain)?
+    let link = RoleLink {
+        member: member.clone()
+        role: role.clone()
+        domain: domain.clone()
+    }
+    if g.link_set.contains(link) {
+        return false
+    }
+    if g.links.len() >= MAX_ROLE_LINKS {
+        fail .BudgetExceeded(MAX_ROLE_LINKS)
+    }
+    insert_validated_link(mut g, link)
+}
+
+/// Remove a role link (`member -> role` in `domain`) and reclaim empty index buckets.
+pub fn RoleGraph.remove_link(mut g: RoleGraph, member: str, role: str, domain: str) -> bool {
+    let target = RoleLink {
+        member: member.clone()
+        role: role.clone()
+        domain: domain.clone()
+    }
+    if !g.link_set.contains(target) {
+        return false
+    }
+    g.link_set.remove(target)
+    let kept: Vec<RoleLink> = []
+    for link in g.links {
+        if link != target {
+            kept.push(link.clone())
+        }
+    }
+    g.links = kept
+
+    let akey = AdjKey { member: member.clone(), domain: domain.clone() }
+    let bucket = g.adj.lookup(akey) ?? []
+    let kept_bucket: Vec<RoleLink> = []
+    for link in bucket {
+        if link != target {
+            kept_bucket.push(link.clone())
+        }
+    }
+    if kept_bucket.is_empty() {
+        g.adj.remove(akey)
+    } else {
+        g.adj.insert(akey, kept_bucket)
+    }
+    true
+}
+
+/// Collect outgoing links for `member` strictly in `domain` plus global `"*"` (zero cross-tenant scan).
+priv fn outgoing_for_domain(g: RoleGraph, member: str, domain: str) -> Vec<RoleLink> {
+    let exact = g.adj.lookup(AdjKey { member: member.clone(), domain: domain.clone() }) ?? []
+    if domain == "*" {
+        return exact
+    }
+    let global = g.adj.lookup(AdjKey { member: member.clone(), domain: "*" }) ?? []
+    if global.is_empty() {
+        return exact
+    }
+    let out = exact
+    for link in global {
+        out.push(link.clone())
+    }
+    out
+}
+
+/// Return the COMPLETE set of inherited `role:*` identifiers for `subject` inside `domain`
+/// (does NOT include `subject` itself, keeping principal and role namespaces strictly separated).
+/// Unrelated tenants' role links are never examined or charged against `max_edges`.
+pub fn RoleGraph.inherited_roles(g: RoleGraph, subject: str, domain: str) -> Vec<str> fails { Error } {
+    let visited = Set.new<str>()
+    let out: Vec<str> = []
+    let frontier: Vec<str> = [subject.clone()]
+    visited.insert(subject.clone())
+
+    let depth: u64 = 0
+    let edges_examined: u64 = 0
+    while !frontier.is_empty() {
+        let next: Vec<str> = []
+        for cur in frontier {
+            let outgoing = outgoing_for_domain(g, cur, domain)
+            for link in outgoing {
+                edges_examined += 1
+                if edges_examined > g.max_edges {
+                    fail .BudgetExceeded(g.max_edges)
+                }
+                if !visited.contains(link.role) {
+                    if depth >= g.max_depth {
+                        fail .DepthExceeded(g.max_depth)
+                    }
+                    if visited.len() >= g.max_visited {
+                        fail .BudgetExceeded(g.max_visited)
+                    }
+                    visited.insert(link.role.clone())
+                    out.push(link.role.clone())
+                    next.push(link.role.clone())
+                }
+            }
+        }
+        frontier = next
+        depth += 1
+    }
+    out
+}
+
+/// Return `[subject, ...inherited_roles]` for callers that want the combined subject + role list.
+pub fn RoleGraph.effective_roles(g: RoleGraph, subject: str, domain: str) -> Vec<str> fails { Error } {
+    let roles = g.inherited_roles(subject, domain)?
+    let out = Vec.with_capacity<str>(roles.len() + 1)
+    out.push(subject.clone())
+    for r in roles {
+        out.push(r.clone())
+    }
+    out
+}
+
+/// Find the shortest role inheritance path from `subject` to `target_role` in `domain`
+/// using predecessor pointers and domain-isolated outgoing edges.
+pub fn RoleGraph.role_chain_explain(g: RoleGraph, subject: str, target_role: str, domain: str) -> RoleChainOutcome {
+    if subject == target_role {
+        return .Found([subject.clone()])
+    }
+    let visited = Set.new<str>()
+    let parent = Map.new<str, str>()
+    visited.insert(subject.clone())
+    let frontier: Vec<str> = [subject.clone()]
+
+    let depth: u64 = 0
+    let edges_examined: u64 = 0
+    let found = false
+    let hit_depth = false
+    while !frontier.is_empty() && !found {
+        let next: Vec<str> = []
+        for cur in frontier {
+            let outgoing = outgoing_for_domain(g, cur, domain)
+            for link in outgoing {
+                edges_examined += 1
+                if edges_examined > g.max_edges {
+                    return .BudgetExceeded(g.max_edges)
+                }
+                if !visited.contains(link.role) {
+                    if depth >= g.max_depth {
+                        hit_depth = true
+                    } else {
+                        if visited.len() >= g.max_visited {
+                            return .BudgetExceeded(g.max_visited)
+                        }
+                        visited.insert(link.role.clone())
+                        parent.insert(link.role.clone(), cur.clone())
+                        if link.role == target_role {
+                            found = true
+                            break
+                        }
+                        next.push(link.role.clone())
+                    }
+                }
+            }
+            if found { break }
+        }
+        frontier = next
+        depth += 1
+    }
+    if !found {
+        if hit_depth {
+            return .DepthExceeded(g.max_depth)
+        }
+        return .NotFound
+    }
+    let rev: Vec<str> = []
+    let cur = target_role.clone()
+    while true {
+        rev.push(cur.clone())
+        if cur == subject {
+            break
+        }
+        let .Some(p) = parent.lookup(cur) else { break }
+        cur = p
+    }
+    let path: Vec<str> = []
+    let n = rev.len()
+    for i in 0..n {
+        path.push(rev[n - 1 - i].clone())
+    }
+    .Found(path)
+}
+
+/// Convenience wrapper returning `Some(path)` when found or `None` otherwise.
+pub fn RoleGraph.role_chain(g: RoleGraph, subject: str, target_role: str, domain: str) -> Option<Vec<str>> {
+    match g.role_chain_explain(subject, target_role, domain) {
+        .Found(path) => .Some(path)
+        _ => .None
+    }
+}

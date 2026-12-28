@@ -1,0 +1,482 @@
+namespace valve
+
+/// Maximum total policy rules stored in one `Enforcer`.
+pub const MAX_POLICIES: u64 = 50_000
+
+/// Named selector target for policy rules and simple requests (eliminates swappable positional strings).
+@derive(Eq, Show)
+pub struct PolicyTarget {
+    pub subject: str,
+    pub domain: str,
+    pub object: str,
+    pub action: str,
+}
+
+/// One authorization policy rule (ACL, multi-tenant RBAC, and optional ABAC predicate).
+@derive(Eq, Show)
+pub struct PolicyRule {
+    pub id: str,
+    pub subject: str,
+    pub domain: str,
+    pub object: str,
+    pub action: str,
+    pub effect: Effect,
+    /// Lower priority numbers are evaluated first under `CombineStrategy.PriorityOrder`.
+    pub priority: i64,
+    /// Optional ABAC attribute predicate validated at insertion time.
+    pub condition: Option<Predicate>,
+}
+
+pub fn PolicyRule.allow(id: str, target: PolicyTarget) -> PolicyRule {
+    PolicyRule {
+        id: id.clone()
+        subject: target.subject.clone()
+        domain: target.domain.clone()
+        object: target.object.clone()
+        action: target.action.clone()
+        effect: .Allow
+        priority: 0
+        condition: .None
+    }
+}
+
+pub fn PolicyRule.deny(id: str, target: PolicyTarget) -> PolicyRule {
+    PolicyRule {
+        id: id.clone()
+        subject: target.subject.clone()
+        domain: target.domain.clone()
+        object: target.object.clone()
+        action: target.action.clone()
+        effect: .Deny
+        priority: 0
+        condition: .None
+    }
+}
+
+/// An authorization request evaluated by `Enforcer`.
+@derive(Eq, Show)
+pub struct Request {
+    pub subject: str,
+    pub domain: str,
+    pub object: str,
+    pub action: str,
+    pub subject_attrs: AttrBag,
+    pub resource_attrs: AttrBag,
+    pub env_attrs: AttrBag,
+}
+
+pub fn Request.of(target: PolicyTarget) -> Request {
+    Request {
+        subject: target.subject.clone()
+        domain: target.domain.clone()
+        object: target.object.clone()
+        action: target.action.clone()
+        subject_attrs: AttrBag.new()
+        resource_attrs: AttrBag.new()
+        env_attrs: AttrBag.new()
+    }
+}
+
+/// Explained authorization decision returned by `Enforcer.enforce_explain`.
+@derive(Eq, Show)
+pub struct Decision {
+    pub allowed: bool,
+    pub effect: Option<Effect>,
+    pub matched_rule_id: Option<str>,
+    pub role_chain: Vec<str>,
+    pub reason: str,
+}
+
+@derive(Eq)
+priv enum RuleMatch {
+    NoMatch,
+    Match(str),
+    Indeterminate,
+}
+
+/// ACL + Multi-Tenant RBAC + ABAC authorization enforcer (`caps: []`).
+/// For Zanzibar-style relationship graphs, use `RebacGraph` directly.
+@derive(Eq, Show)
+pub struct Enforcer {
+    priv rules: Vec<PolicyRule>,
+    priv rule_ids: Set<str>,
+    pub roles: RoleGraph,
+    pub strategy: CombineStrategy,
+    priv next_csv_seq: u64,
+}
+
+pub fn Enforcer.new() -> Enforcer {
+    Enforcer {
+        rules: []
+        rule_ids: Set.new<str>()
+        roles: RoleGraph.new()
+        strategy: .DenyOverrides
+        next_csv_seq: 1
+    }
+}
+
+pub fn Enforcer.with_strategy(strategy: CombineStrategy) -> Enforcer {
+    Enforcer {
+        rules: []
+        rule_ids: Set.new<str>()
+        roles: RoleGraph.new()
+        strategy: strategy
+        next_csv_seq: 1
+    }
+}
+
+pub fn Enforcer.rule_count(e: Enforcer) -> u64 {
+    e.rules.len()
+}
+
+pub fn Enforcer.rules_view(e: Enforcer) -> [PolicyRule] {
+    e.rules.view_of()
+}
+
+/// Validate all policy fields, field-specific selectors, and optional ABAC predicate.
+priv fn validate_policy_rule(rule: PolicyRule) fails { Error } {
+    validate_ident("rule.id", rule.id, 128)?
+    validate_subject_selector(rule.subject)?
+    validate_domain_selector(rule.domain)?
+    validate_object_selector(rule.object)?
+    validate_action_selector(rule.action)?
+    if rule.condition is .Some(pred) {
+        validate_predicate(pred)?
+    }
+}
+
+/// Infallible insert of a pre-validated, duplicate-checked policy rule (used by `add_policy`
+/// and atomic `load_csv` commit).
+priv fn insert_validated_policy(mut e: Enforcer, rule: PolicyRule) {
+    e.rule_ids.insert(rule.id.clone())
+    e.rules.push(rule.clone())
+}
+
+/// Add a validated policy rule. O(1) duplicate-ID check; rejects invalid selectors, invalid
+/// path patterns, invalid ABAC predicates, duplicate IDs, or exceeding `MAX_POLICIES`.
+pub fn Enforcer.add_policy(mut e: Enforcer, rule: PolicyRule) fails { Error } {
+    validate_policy_rule(rule)?
+    if e.rule_ids.contains(rule.id) {
+        fail .InvalidPolicy("duplicate policy rule id '${rule.id}'")
+    }
+    if e.rules.len() >= MAX_POLICIES {
+        fail .BudgetExceeded(MAX_POLICIES)
+    }
+    insert_validated_policy(mut e, rule)
+}
+
+/// Remove a policy rule by ID, preserving insertion order of remaining rules.
+pub fn Enforcer.remove_policy(mut e: Enforcer, rule_id: str) -> bool {
+    if !e.rule_ids.contains(rule_id) {
+        return false
+    }
+    e.rule_ids.remove(rule_id)
+    let kept: Vec<PolicyRule> = []
+    for r in e.rules {
+        if r.id != rule_id {
+            kept.push(r.clone())
+        }
+    }
+    e.rules = kept
+    true
+}
+
+/// Assign `role` (`role:<name>`) to `subject` (concrete principal or parent role) within `domain`.
+pub fn Enforcer.add_role(mut e: Enforcer, subject: str, role: str, domain: str) -> bool fails { Error } {
+    e.roles.add_link(subject, role, domain)?
+}
+
+/// Remove a role assignment.
+pub fn Enforcer.remove_role(mut e: Enforcer, subject: str, role: str, domain: str) -> bool {
+    e.roles.remove_link(subject, role, domain)
+}
+
+priv fn validate_request(req: Request) fails { Error } {
+    validate_concrete("request.subject", req.subject, 256)?
+    validate_concrete("request.domain", req.domain, 256)?
+    validate_concrete("request.object", req.object, 512)?
+    validate_concrete("request.action", req.action, 128)?
+    if req.subject.starts_with(ROLE_PREFIX) {
+        fail .InvalidRequest("request.subject must not use reserved role prefix '$ROLE_PREFIX'")
+    }
+    if req.subject.contains("*") || req.subject.contains("/") {
+        fail .InvalidRequest("request.subject must not contain '*' or '/'")
+    }
+    if req.domain.contains("*") || req.domain.contains("/") {
+        fail .InvalidRequest("request.domain must not contain '*' or '/'")
+    }
+    if req.object.starts_with("/") && !is_canonical_path(req.object) {
+        fail .InvalidRequest("request.object path is not canonical")
+    }
+    if req.action.starts_with("/") {
+        fail .InvalidRequest("request.action must not start with '/'")
+    }
+    for i in 0..req.action.len() {
+        let b = req.action.byte(i)
+        if b == 92 || b == 63 || b == 35 {
+            fail .InvalidRequest("request.action contains forbidden character")
+        }
+    }
+}
+
+/// Match a validated rule against a concrete request using strict field-specific matchers
+/// and separated principal vs `role:*` namespaces.
+priv fn rule_matches(rule: PolicyRule, req: Request, inherited_roles: [str]) -> RuleMatch {
+    if !match_domain(rule.domain, req.domain) {
+        return .NoMatch
+    }
+    if !match_action(rule.action, req.action) {
+        return .NoMatch
+    }
+    if !match_object(rule.object, req.object) {
+        return .NoMatch
+    }
+
+    let matched_sub: Option<str> = .None
+    if rule.subject.starts_with(ROLE_PREFIX) {
+        // Role selector: matches ONLY inherited `role:*` identifiers by exact equality.
+        for r in inherited_roles {
+            if rule.subject == r {
+                matched_sub = .Some(r.clone())
+                break
+            }
+        }
+    } else if rule.subject == "*" || rule.subject == req.subject {
+        // Principal selector: matches ONLY the concrete principal, never role names.
+        matched_sub = .Some(req.subject.clone())
+    }
+
+    let .Some(sub_hit) = matched_sub else { return .NoMatch }
+
+    if rule.condition is .Some(pred) {
+        match eval_predicate(pred, req.subject_attrs, req.resource_attrs, req.env_attrs) {
+            .Match => return .Match(sub_hit)
+            .NoMatch => return .NoMatch
+            .Indeterminate => return .Indeterminate
+        }
+    }
+    .Match(sub_hit)
+}
+
+priv fn resolve_chain(roles: RoleGraph, subject: str, target: Option<str>, domain: str) -> Vec<str> {
+    match target {
+        .Some(s) => roles.role_chain(subject, s, domain) ?? [subject.clone()]
+        .None => [subject.clone()]
+    }
+}
+
+/// Fast boolean authorization check (skips `Decision`, `role_chain`, and reason string allocation).
+pub fn Enforcer.enforce(e: Enforcer, req: Request) -> bool {
+    let valid = try { validate_request(req)? }
+    if valid is .Err(_) {
+        return false
+    }
+    let roles_res = try { e.roles.inherited_roles(req.subject, req.domain)? }
+    let inherited = match roles_res {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+
+    let saw_allow = false
+    let saw_deny = false
+    let best_prio_set = false
+    let best_prio: i64 = 0
+    let best_prio_allow = false
+
+    for rule in e.rules {
+        match rule_matches(rule, req, inherited.view_of()) {
+            .NoMatch => {}
+            .Indeterminate => {
+                if rule.effect == .Deny {
+                    return false
+                }
+            }
+            .Match(_) => {
+                match rule.effect {
+                    .Allow => saw_allow = true
+                    .Deny => saw_deny = true
+                }
+                if !best_prio_set || rule.priority < best_prio {
+                    best_prio_set = true
+                    best_prio = rule.priority
+                    best_prio_allow = rule.effect == .Allow
+                }
+            }
+        }
+    }
+
+    match e.strategy {
+        .DenyOverrides => saw_allow && !saw_deny
+        .AllowOverrides => saw_allow
+        .PriorityOrder => best_prio_set && best_prio_allow
+    }
+}
+
+/// Evaluate `req` against all policies and RBAC/ABAC rules, returning a full `Decision` trace.
+pub fn Enforcer.enforce_explain(e: Enforcer, req: Request) -> Decision {
+    let valid = try { validate_request(req)? }
+    if valid is .Err(err) {
+        return Decision {
+            allowed: false
+            effect: .None
+            matched_rule_id: .None
+            role_chain: []
+            reason: "denied: invalid request ($err)"
+        }
+    }
+
+    let roles_res = try { e.roles.inherited_roles(req.subject, req.domain)? }
+    let inherited = match roles_res {
+        .Ok(v) => v
+        .Err(err) => {
+            return Decision {
+                allowed: false
+                effect: .None
+                matched_rule_id: .None
+                role_chain: []
+                reason: "denied: incomplete role closure ($err)"
+            }
+        }
+    }
+
+    let best_allow_id: Option<str> = .None
+    let best_allow_sub: Option<str> = .None
+    let best_deny_id: Option<str> = .None
+    let best_deny_sub: Option<str> = .None
+    let indeterminate_allow_id: Option<str> = .None
+
+    let best_prio_set = false
+    let best_prio: i64 = 0
+    let best_prio_effect: Effect = .Deny
+    let best_prio_id: str = ""
+    let best_prio_sub: str = ""
+
+    for rule in e.rules {
+        match rule_matches(rule, req, inherited.view_of()) {
+            .NoMatch => {}
+            .Indeterminate => {
+                if rule.effect == .Deny {
+                    return Decision {
+                        allowed: false
+                        effect: .None
+                        matched_rule_id: .Some(rule.id.clone())
+                        role_chain: []
+                        reason: "denied: indeterminate condition on deny rule '${rule.id}'"
+                    }
+                }
+                if indeterminate_allow_id is .None {
+                    indeterminate_allow_id = .Some(rule.id.clone())
+                }
+            }
+            .Match(sub_hit) => {
+                match rule.effect {
+                    .Allow => {
+                        if best_allow_id is .None {
+                            best_allow_id = .Some(rule.id.clone())
+                            best_allow_sub = .Some(sub_hit.clone())
+                        }
+                    }
+                    .Deny => {
+                        if best_deny_id is .None {
+                            best_deny_id = .Some(rule.id.clone())
+                            best_deny_sub = .Some(sub_hit.clone())
+                        }
+                    }
+                }
+                if !best_prio_set || rule.priority < best_prio {
+                    best_prio_set = true
+                    best_prio = rule.priority
+                    best_prio_effect = rule.effect
+                    best_prio_id = rule.id.clone()
+                    best_prio_sub = sub_hit
+                }
+            }
+        }
+    }
+
+    match e.strategy {
+        .DenyOverrides => {
+            if best_deny_id is .Some(rid) {
+                return Decision {
+                    allowed: false
+                    effect: .Some(.Deny)
+                    matched_rule_id: .Some(rid.clone())
+                    role_chain: resolve_chain(e.roles, req.subject, best_deny_sub, req.domain)
+                    reason: "denied by rule '$rid' (deny-overrides)"
+                }
+            }
+            if best_allow_id is .Some(rid) {
+                return Decision {
+                    allowed: true
+                    effect: .Some(.Allow)
+                    matched_rule_id: .Some(rid.clone())
+                    role_chain: resolve_chain(e.roles, req.subject, best_allow_sub, req.domain)
+                    reason: "allowed by rule '$rid'"
+                }
+            }
+        }
+        .AllowOverrides => {
+            if best_allow_id is .Some(rid) {
+                return Decision {
+                    allowed: true
+                    effect: .Some(.Allow)
+                    matched_rule_id: .Some(rid.clone())
+                    role_chain: resolve_chain(e.roles, req.subject, best_allow_sub, req.domain)
+                    reason: "allowed by rule '$rid' (allow-overrides)"
+                }
+            }
+            if best_deny_id is .Some(rid) {
+                return Decision {
+                    allowed: false
+                    effect: .Some(.Deny)
+                    matched_rule_id: .Some(rid.clone())
+                    role_chain: resolve_chain(e.roles, req.subject, best_deny_sub, req.domain)
+                    reason: "denied by rule '$rid'"
+                }
+            }
+        }
+        .PriorityOrder => {
+            if best_prio_set {
+                let is_allow = best_prio_effect == .Allow
+                return Decision {
+                    allowed: is_allow
+                    effect: .Some(best_prio_effect)
+                    matched_rule_id: .Some(best_prio_id.clone())
+                    role_chain: resolve_chain(e.roles, req.subject, .Some(best_prio_sub), req.domain)
+                    reason: if is_allow {
+                        "allowed by highest-priority rule '$best_prio_id'"
+                    } else {
+                        "denied by highest-priority rule '$best_prio_id'"
+                    }
+                }
+            }
+        }
+    }
+
+    if indeterminate_allow_id is .Some(rid) {
+        return Decision {
+            allowed: false
+            effect: .None
+            matched_rule_id: .Some(rid.clone())
+            role_chain: []
+            reason: "denied: indeterminate condition on rule '$rid'"
+        }
+    }
+
+    Decision {
+        allowed: false
+        effect: .None
+        matched_rule_id: .None
+        role_chain: []
+        reason: "denied: no matching policy (default deny)"
+    }
+}
+
+/// Evaluate a batch of requests in order.
+pub fn Enforcer.batch_enforce(e: Enforcer, reqs: [Request]) -> Vec<bool> {
+    let out = Vec.with_capacity<bool>(reqs.len())
+    for r in reqs {
+        out.push(e.enforce(r))
+    }
+    out
+}

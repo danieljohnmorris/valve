@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Blood v0.0.26
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" toolchain install 0.0.26
+          "$HOME/.blood/bin/blood" toolchain default 0.0.26
+          ver=$("$HOME/.blood/bin/blood" --version)
+          echo "$ver"
+          case "$ver" in
+            "blood 0.0.26"|"blood 0.0.26 "*) ;;
+            *) echo "unexpected blood version: $ver" >&2; exit 1 ;;
+          esac
+
+      - name: Check, lint, debug tests, and scrubbed release tests
+        env:
+          BLOOD_RT_SCRUB: "1"
+          BLOOD_RT_NOCACHE: "1"
+        run: |
+          blood check --all-errors
+          blood lint
+          blood test
+          blood test --release
