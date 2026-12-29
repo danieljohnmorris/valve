@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>valve v0.1.0 — Zero-Capability RBAC, ABAC & Zanzibar ReBAC Engine</title>
+  <meta name="description" content="Pure-Blood, caps: [] RBAC, three-valued ABAC, and tenant-scoped Google Zanzibar-style ReBAC authorization engine for Blood v0.0.26.">
+  <meta property="og:title" content="valve v0.1.0">
+  <meta property="og:description" content="Pure-Blood, caps: [] RBAC, three-valued ABAC, and tenant-scoped Google Zanzibar-style ReBAC authorization engine for Blood v0.0.26.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="stack-bar">
+    <div class="stack-bar-inner">
+      <span class="stack-brand"><span class="stack-dot"></span>Blood Production Stack</span>
+      <nav class="stack-links">
+        <a href="https://danieljohnmorris.github.io/blood-jobs/">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/" class="active">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/">blood-mw</a> <a href="https://blood.so">blood.so</a>
+      </nav>
+    </div>
+  </div>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="logo" href="index.html"><span>valve</span><span class="logo-ver">v0.1.0</span></a>
+      <nav class="nav-links">
+        <a href="index.html" class="current">Overview</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#guarantees">Security &amp; Guarantees</a>
+        <a href="https://github.com/danieljohnmorris/valve" class="nav-cta">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <h1>Authorization that runs anywhere, with zero host capabilities.</h1>
+          <p class="lead">Pure-Blood, <code>caps: []</code>, zero-FFI <strong>RBAC, three-valued ABAC, and tenant-scoped Google Zanzibar ReBAC</strong> policy engine. Deterministic, indexed, cycle-safe, and fail-closed.</p>
+          <div class="hero-actions">
+            <div class="install-cmd">
+              <span>$ blood pkg add github:danieljohnmorris/valve@v0.1.0</span>
+              <button type="button" data-copy="blood pkg add github:danieljohnmorris/valve@v0.1.0">Copy</button>
+            </div>
+            <a class="btn-secondary" href="https://github.com/danieljohnmorris/valve">View source</a>
+          </div>
+        </div>
+        <ul class="ledger">
+          <li><span class="ledger-key">Capabilities</span><span class="ledger-val"><strong><code>caps: []</code></strong> · zero filesystem, network, clock, or FFI grants required</span></li>
+          <li><span class="ledger-key">Throughput</span><span class="ledger-val"><strong>~2.72M ABAC ops/s</strong> · <strong>~1.08M 4-hop ReBAC ops/s</strong> · ~144k RBAC ops/s (M3 Max)</span></li>
+          <li><span class="ledger-key">Security</span><span class="ledger-val"><strong>Fail-closed</strong> · 3-valued ABAC · <code>role:</code> namespace separation · tenant-isolated indexes</span></li>
+          <li><span class="ledger-key">Audit &amp; CI</span><span class="ledger-val"><strong>4× Astra 6.3 rounds</strong> · 0 Critical · 0 High · <code>0 lint findings</code> · 11/11 scrubbed tests</span></li>
+        </ul>
+      </div>
+    </section>
+
+    <div class="container">
+      <h2 id="quickstart">Quickstart</h2>
+      <div class="code-tabs">
+        <div class="tab-bar" role="tablist">
+          <button class="tab-btn" role="tab" aria-selected="true" data-tab="rbac">Multi-Tenant RBAC</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="rebac">Zanzibar ReBAC</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="abac">Three-Valued ABAC</button>
+        </div>
+        <div class="tab-panel active" data-panel="rbac">
+<pre>let e = valve.Enforcer.new()
+e.add_role(&quot;alice&quot;, &quot;role:admin&quot;, &quot;org_1&quot;)?
+e.add_role(&quot;role:admin&quot;, &quot;role:editor&quot;, &quot;org_1&quot;)?
+
+e.add_policy(valve.PolicyRule.allow(&quot;p1&quot;, valve.PolicyTarget {
+    subject: &quot;role:editor&quot;, domain: &quot;org_1&quot;, object: &quot;/docs/*&quot;, action: &quot;write&quot;
+}))?
+assert e.enforce(valve.Request.of(valve.PolicyTarget {
+    subject: &quot;alice&quot;, domain: &quot;org_1&quot;, object: &quot;/docs/spec&quot;, action: &quot;write&quot;
+}))</pre>
+        </div>
+        <div class="tab-panel" data-panel="rebac">
+<pre>let g = valve.RebacGraph.new()
+let alice = valve.EntityRef.new(&quot;user&quot;, &quot;alice&quot;)
+let eng = valve.EntityRef.new(&quot;team&quot;, &quot;eng&quot;)
+let folder = valve.EntityRef.new(&quot;folder&quot;, &quot;specs&quot;)
+let doc42 = valve.EntityRef.new(&quot;doc&quot;, &quot;42&quot;)
+
+g.add_rule(.Implies { object_type: &quot;doc&quot;, from_relation: &quot;editor&quot;, grants_relation: &quot;viewer&quot; })?
+g.add_rule(.TupleToUserset {
+    object_type: &quot;doc&quot;, relation: &quot;editor&quot;, tupleset_relation: &quot;parent&quot;,
+    parent_type: &quot;folder&quot;, computed_relation: &quot;editor&quot;
+})?
+g.add_tuple(valve.Tuple.direct(&quot;acme&quot;, eng, &quot;member&quot;, alice))?
+g.add_tuple(valve.Tuple.userset(&quot;acme&quot;, folder, &quot;editor&quot;, eng, &quot;member&quot;))?
+g.add_tuple(valve.Tuple.direct(&quot;acme&quot;, doc42, &quot;parent&quot;, folder))?
+
+assert g.check(&quot;acme&quot;, alice, &quot;viewer&quot;, doc42)
+assert !g.check(&quot;other_corp&quot;, alice, &quot;viewer&quot;, doc42)</pre>
+        </div>
+        <div class="tab-panel" data-panel="abac">
+<pre>// Missing attributes or type mismatches yield Indeterminate — never fail open
+let cond = valve.Predicate.And([
+    .Eq(.Resource(&quot;owner_id&quot;), .Subject(&quot;id&quot;)),
+    .Neq(.Resource(&quot;locked&quot;), .Lit(.Bool(true))),
+    .Lt(.Env(&quot;hour&quot;), .Lit(.Int(18))),
+])</pre>
+        </div>
+      </div>
+
+      <h2>Benchmarks (Apple M3 Max, <code>--release</code>)</h2>
+      <div class="bar-row"><div class="bar-label">ABAC enforce (3-clause predicate)</div><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div><div class="bar-val">~2,720,000 ops/s</div></div>
+      <div class="bar-row"><div class="bar-label">Zanzibar ReBAC 4-hop check (503 tuples)</div><div class="bar-track"><div class="bar-fill" style="width:40%"></div></div><div class="bar-val">~1,084,000 ops/s</div></div>
+      <div class="bar-row"><div class="bar-label">Multi-tenant RBAC (50 rules, 3-hop)</div><div class="bar-track"><div class="bar-fill" style="width:10%"></div></div><div class="bar-val">~144,000 ops/s</div></div>
+
+      <h2 id="guarantees">Verified Guarantees</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Guarantee</th><th>Implementation</th><th>Status</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>Zero Capabilities</strong></td><td>Declared <code>caps: []</code> — safe for servers, CLIs, and WASM</td><td><span class="badge-ok">Verified</span></td></tr>
+            <tr><td><strong>Three-Valued ABAC</strong></td><td><code>Not(Indeterminate) == Indeterminate</code>; indeterminate Deny always fails closed</td><td><span class="badge-ok">Verified</span></td></tr>
+            <tr><td><strong>Domain-Isolated Budgets</strong></td><td>Unrelated tenants never share RBAC or ReBAC traversal work</td><td><span class="badge-ok">Verified</span></td></tr>
+            <tr><td><strong>Atomic CSV Codec</strong></td><td>Pre-commit staging + infallible commit + lossless export guard</td><td><span class="badge-ok">Verified</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout">
+        <strong>Verification command:</strong> Run <code>blood check --all-errors &amp;&amp; blood lint &amp;&amp; blood test &amp;&amp; BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release</code> to reproduce every check locally on Blood <code>v0.0.26</code>.
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div><strong>valve</strong> · Pure Blood v0.0.26 · MIT License · Copyright &copy; 2026 Daniel John Morris</div>
+      <div class="footer-stack"><a href="https://danieljohnmorris.github.io/blood-jobs/">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/">blood-mw</a> <a href="https://blood.so">blood.so</a></div>
+    </div>
+  </footer>
+  <script src="app.js"></script>
+</body>
+</html>
