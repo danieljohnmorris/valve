@@ -1,6 +1,7 @@
 # valve
 
 [![CI](https://github.com/danieljohnmorris/valve/actions/workflows/ci.yml/badge.svg)](https://github.com/danieljohnmorris/valve/actions/workflows/ci.yml)
+[![blood.so](https://img.shields.io/badge/blood.so-listed-dc1f3a)](https://blood.so/project/danieljohnmorris--valve/?utm_source=github&utm_medium=badge)
 [![Blood](https://img.shields.io/badge/blood-0.0.26-8B0000)](https://blood-lang.org)
 [![Capabilities](https://img.shields.io/badge/caps-none%20(%5B%5D)-brightgreen)](./package.blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
