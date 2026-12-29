@@ -219,9 +219,19 @@ priv fn validate_request(req: Request) fails { Error } {
     }
 }
 
-/// Match a validated rule against a concrete request using strict field-specific matchers
-/// and separated principal vs `role:*` namespaces.
-priv fn rule_matches(rule: PolicyRule, req: Request, inherited_roles: [str]) -> RuleMatch {
+/// Match a validated rule against a concrete request using strict field-specific matchers,
+/// O(1) role-set membership, and a shared request-wide evaluation work budget.
+priv fn rule_matches(
+    rule: PolicyRule,
+    req: Request,
+    inherited_roles: Set<str>,
+    mut work_used: u64,
+    work_limit: u64,
+) -> RuleMatch {
+    work_used += 1
+    if work_used > work_limit {
+        return .Indeterminate
+    }
     if !match_domain(rule.domain, req.domain) {
         return .NoMatch
     }
@@ -234,12 +244,9 @@ priv fn rule_matches(rule: PolicyRule, req: Request, inherited_roles: [str]) -> 
 
     let matched_sub: Option<str> = .None
     if rule.subject.starts_with(ROLE_PREFIX) {
-        // Role selector: matches ONLY inherited `role:*` identifiers by exact equality.
-        for r in inherited_roles {
-            if rule.subject == r {
-                matched_sub = .Some(r.clone())
-                break
-            }
+        // Role selector: matches ONLY inherited `role:*` identifiers in O(1) via hash set.
+        if inherited_roles.contains(rule.subject) {
+            matched_sub = .Some(rule.subject.clone())
         }
     } else if rule.subject == "*" || rule.subject == req.subject {
         // Principal selector: matches ONLY the concrete principal, never role names.
@@ -249,7 +256,7 @@ priv fn rule_matches(rule: PolicyRule, req: Request, inherited_roles: [str]) -> 
     let .Some(sub_hit) = matched_sub else { return .NoMatch }
 
     if rule.condition is .Some(pred) {
-        match eval_predicate(pred, req.subject_attrs, req.resource_attrs, req.env_attrs) {
+        match eval_predicate_prevalidated(pred, req.subject_attrs, req.resource_attrs, req.env_attrs, mut work_used, work_limit) {
             .Match => return .Match(sub_hit)
             .NoMatch => return .NoMatch
             .Indeterminate => return .Indeterminate
@@ -260,7 +267,13 @@ priv fn rule_matches(rule: PolicyRule, req: Request, inherited_roles: [str]) -> 
 
 priv fn resolve_chain(roles: RoleGraph, subject: str, target: Option<str>, domain: str) -> Vec<str> {
     match target {
-        .Some(s) => roles.role_chain(subject, s, domain) ?? [subject.clone()]
+        .Some(s) => {
+            if s == subject {
+                [subject.clone()]
+            } else {
+                roles.role_chain(subject, s, domain) ?? [subject.clone()]
+            }
+        }
         .None => [subject.clone()]
     }
 }
@@ -276,18 +289,23 @@ pub fn Enforcer.enforce(e: Enforcer, req: Request) -> bool {
         .Ok(v) => v
         .Err(_) => return false
     }
+    let inherited_set = Set.new<str>()
+    for r in inherited {
+        inherited_set.insert(r.clone())
+    }
 
     let saw_allow = false
     let saw_deny = false
     let best_prio_set = false
     let best_prio: i64 = 0
     let best_prio_allow = false
+    let work_used: u64 = 0
 
     for rule in e.rules {
-        match rule_matches(rule, req, inherited.view_of()) {
+        match rule_matches(rule, req, inherited_set, mut work_used, MAX_ENFORCE_WORK) {
             .NoMatch => {}
             .Indeterminate => {
-                if rule.effect == .Deny {
+                if work_used > MAX_ENFORCE_WORK || rule.effect == .Deny {
                     return false
                 }
             }
@@ -338,6 +356,10 @@ pub fn Enforcer.enforce_explain(e: Enforcer, req: Request) -> Decision {
             }
         }
     }
+    let inherited_set = Set.new<str>()
+    for r in inherited {
+        inherited_set.insert(r.clone())
+    }
 
     let best_allow_id: Option<str> = .None
     let best_allow_sub: Option<str> = .None
@@ -350,11 +372,21 @@ pub fn Enforcer.enforce_explain(e: Enforcer, req: Request) -> Decision {
     let best_prio_effect: Effect = .Deny
     let best_prio_id: str = ""
     let best_prio_sub: str = ""
+    let work_used: u64 = 0
 
     for rule in e.rules {
-        match rule_matches(rule, req, inherited.view_of()) {
+        match rule_matches(rule, req, inherited_set, mut work_used, MAX_ENFORCE_WORK) {
             .NoMatch => {}
             .Indeterminate => {
+                if work_used > MAX_ENFORCE_WORK {
+                    return Decision {
+                        allowed: false
+                        effect: .None
+                        matched_rule_id: .Some(rule.id.clone())
+                        role_chain: []
+                        reason: "denied: evaluation work budget exceeded ($MAX_ENFORCE_WORK)"
+                    }
+                }
                 if rule.effect == .Deny {
                     return Decision {
                         allowed: false

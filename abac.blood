@@ -4,8 +4,12 @@ namespace valve
 pub const MAX_PREDICATE_DEPTH: u64 = 32
 /// Maximum total AST nodes in a single ABAC predicate.
 pub const MAX_PREDICATE_NODES: u64 = 256
-/// Maximum evaluation steps per `eval_predicate` call (bounds standalone calls too).
+/// Maximum AST node evaluation steps per `eval_predicate` call (bounds standalone calls too).
 pub const MAX_EVAL_STEPS: u64 = 512
+/// Maximum element/comparison work units per standalone `eval_predicate` call.
+pub const MAX_PREDICATE_WORK: u64 = 4096
+/// Maximum request-wide policy and ABAC evaluation work units in `Enforcer`.
+pub const MAX_ENFORCE_WORK: u64 = 200_000
 /// Maximum entries permitted in one `AttrBag`.
 pub const MAX_ATTR_BAG_ENTRIES: u64 = 128
 /// Maximum byte length of an attribute key.
@@ -235,38 +239,131 @@ priv fn validate_predicate_rec(pred: Predicate, depth: u64, mut nodes: u64) fail
     }
 }
 
-priv fn same_variant(a: AttrValue, b: AttrValue) -> bool {
-    match a {
-        .Str(_) => b is .Str(_)
-        .Int(_) => b is .Int(_)
-        .Bool(_) => b is .Bool(_)
-        .StrList(_) => b is .StrList(_)
+priv fn resolve_ref(
+    v: ValueRef,
+    subject: AttrBag,
+    resource: AttrBag,
+    env: AttrBag,
+    mut work_used: u64,
+    work_limit: u64,
+) -> Option<AttrValue> {
+    work_used += 1
+    if work_used > work_limit {
+        return .None
     }
-}
-
-priv fn resolve_ref(v: ValueRef, subject: AttrBag, resource: AttrBag, env: AttrBag) -> Option<AttrValue> {
-    let raw: Option<AttrValue> = match v {
-        .Subject(k) => subject.get(k)
-        .Resource(k) => resource.get(k)
-        .Env(k) => env.get(k)
-        .Lit(val) => .Some(val.clone())
-    }
-    match raw {
-        .Some(val) => {
+    match v {
+        .Subject(k) => {
+            if k.is_empty() || k.len() > MAX_ATTR_KEY_LEN {
+                return .None
+            }
+            let .Some(val) = subject.attrs.get_view(k) else { return .None }
             if attr_value_within_bounds(val) {
-                .Some(val)
+                .Some(val.to_owned())
             } else {
                 .None
             }
         }
-        .None => .None
+        .Resource(k) => {
+            if k.is_empty() || k.len() > MAX_ATTR_KEY_LEN {
+                return .None
+            }
+            let .Some(val) = resource.attrs.get_view(k) else { return .None }
+            if attr_value_within_bounds(val) {
+                .Some(val.to_owned())
+            } else {
+                .None
+            }
+        }
+        .Env(k) => {
+            if k.is_empty() || k.len() > MAX_ATTR_KEY_LEN {
+                return .None
+            }
+            let .Some(val) = env.attrs.get_view(k) else { return .None }
+            if attr_value_within_bounds(val) {
+                .Some(val.to_owned())
+            } else {
+                .None
+            }
+        }
+        .Lit(val) => {
+            if attr_value_within_bounds(val) {
+                .Some(val.clone())
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn eval_attr_eq(
+    va: AttrValue,
+    vb: AttrValue,
+    mut work_used: u64,
+    work_limit: u64,
+) -> PredicateResult {
+    match va {
+        .Str(sa) => {
+            let .Str(sb) = vb else { return .Indeterminate }
+            work_used += 1
+            if work_used > work_limit { return .Indeterminate }
+            if sa == sb { .Match } else { .NoMatch }
+        }
+        .Int(ia) => {
+            let .Int(ib) = vb else { return .Indeterminate }
+            work_used += 1
+            if work_used > work_limit { return .Indeterminate }
+            if ia == ib { .Match } else { .NoMatch }
+        }
+        .Bool(ba) => {
+            let .Bool(bb) = vb else { return .Indeterminate }
+            work_used += 1
+            if work_used > work_limit { return .Indeterminate }
+            if ba == bb { .Match } else { .NoMatch }
+        }
+        .StrList(xa) => {
+            let .StrList(xb) = vb else { return .Indeterminate }
+            if xa.len() != xb.len() {
+                work_used += 1
+                if work_used > work_limit { return .Indeterminate }
+                return .NoMatch
+            }
+            let n = xa.len()
+            for i in 0..n {
+                work_used += 1
+                if work_used > work_limit {
+                    return .Indeterminate
+                }
+                if xa[i] != xb[i] {
+                    return .NoMatch
+                }
+            }
+            .Match
+        }
     }
 }
 
 /// Evaluate an ABAC predicate with three-valued semantics (`Match`, `NoMatch`, `Indeterminate`).
-/// Enforces depth, node/step budget, bag cardinality, and payload size bounds even when called
-/// directly without `Enforcer.add_policy`.
+/// Enforces full predicate validation (depth, `MAX_PREDICATE_NODES`, key length, literal bounds),
+/// bag cardinality, AST step budget, and list/comparison work budget even when called directly
+/// without `Enforcer.add_policy`.
 pub fn eval_predicate(pred: Predicate, subject: AttrBag, resource: AttrBag, env: AttrBag) -> PredicateResult {
+    let valid = try { validate_predicate(pred)? }
+    if valid is .Err(_) {
+        return .Indeterminate
+    }
+    let work_used: u64 = 0
+    eval_predicate_prevalidated(pred, subject, resource, env, mut work_used, MAX_PREDICATE_WORK)
+}
+
+/// Prevalidated predicate evaluation sharing a caller-supplied work budget (used by `Enforcer`).
+priv fn eval_predicate_prevalidated(
+    pred: Predicate,
+    subject: AttrBag,
+    resource: AttrBag,
+    env: AttrBag,
+    mut work_used: u64,
+    work_limit: u64,
+) -> PredicateResult {
     if subject.len() > MAX_ATTR_BAG_ENTRIES
         || resource.len() > MAX_ATTR_BAG_ENTRIES
         || env.len() > MAX_ATTR_BAG_ENTRIES
@@ -274,7 +371,7 @@ pub fn eval_predicate(pred: Predicate, subject: AttrBag, resource: AttrBag, env:
         return .Indeterminate
     }
     let steps: u64 = 0
-    eval_predicate_bounded(pred, subject, resource, env, 0, mut steps)
+    eval_predicate_bounded(pred, subject, resource, env, 0, mut steps, mut work_used, work_limit)
 }
 
 priv fn eval_predicate_bounded(
@@ -284,9 +381,12 @@ priv fn eval_predicate_bounded(
     env: AttrBag,
     depth: u64,
     mut steps: u64,
+    mut work_used: u64,
+    work_limit: u64,
 ) -> PredicateResult {
     steps += 1
-    if steps > MAX_EVAL_STEPS {
+    work_used += 1
+    if steps > MAX_EVAL_STEPS || work_used > work_limit {
         return .Indeterminate
     }
     if depth >= MAX_PREDICATE_DEPTH {
@@ -294,47 +394,45 @@ priv fn eval_predicate_bounded(
     }
     match pred {
         .Eq(a, b) => {
-            let .Some(va) = resolve_ref(a, subject, resource, env) else { return .Indeterminate }
-            let .Some(vb) = resolve_ref(b, subject, resource, env) else { return .Indeterminate }
-            if !same_variant(va, vb) {
-                return .Indeterminate
-            }
-            if va == vb { .Match } else { .NoMatch }
+            let .Some(va) = resolve_ref(a, subject, resource, env, mut work_used, work_limit) else { return .Indeterminate }
+            let .Some(vb) = resolve_ref(b, subject, resource, env, mut work_used, work_limit) else { return .Indeterminate }
+            eval_attr_eq(va, vb, mut work_used, work_limit)
         }
         .Neq(a, b) => {
-            let .Some(va) = resolve_ref(a, subject, resource, env) else { return .Indeterminate }
-            let .Some(vb) = resolve_ref(b, subject, resource, env) else { return .Indeterminate }
-            if !same_variant(va, vb) {
-                return .Indeterminate
+            let .Some(va) = resolve_ref(a, subject, resource, env, mut work_used, work_limit) else { return .Indeterminate }
+            let .Some(vb) = resolve_ref(b, subject, resource, env, mut work_used, work_limit) else { return .Indeterminate }
+            match eval_attr_eq(va, vb, mut work_used, work_limit) {
+                .Match => .NoMatch
+                .NoMatch => .Match
+                .Indeterminate => .Indeterminate
             }
-            if va != vb { .Match } else { .NoMatch }
         }
         .Lt(a, b) => {
-            let .Some(.Int(ia)) = resolve_ref(a, subject, resource, env) else { return .Indeterminate }
-            let .Some(.Int(ib)) = resolve_ref(b, subject, resource, env) else { return .Indeterminate }
+            let .Some(.Int(ia)) = resolve_ref(a, subject, resource, env, mut work_used, work_limit) else { return .Indeterminate }
+            let .Some(.Int(ib)) = resolve_ref(b, subject, resource, env, mut work_used, work_limit) else { return .Indeterminate }
             if ia < ib { .Match } else { .NoMatch }
         }
         .Lte(a, b) => {
-            let .Some(.Int(ia)) = resolve_ref(a, subject, resource, env) else { return .Indeterminate }
-            let .Some(.Int(ib)) = resolve_ref(b, subject, resource, env) else { return .Indeterminate }
+            let .Some(.Int(ia)) = resolve_ref(a, subject, resource, env, mut work_used, work_limit) else { return .Indeterminate }
+            let .Some(.Int(ib)) = resolve_ref(b, subject, resource, env, mut work_used, work_limit) else { return .Indeterminate }
             if ia <= ib { .Match } else { .NoMatch }
         }
         .Gt(a, b) => {
-            let .Some(.Int(ia)) = resolve_ref(a, subject, resource, env) else { return .Indeterminate }
-            let .Some(.Int(ib)) = resolve_ref(b, subject, resource, env) else { return .Indeterminate }
+            let .Some(.Int(ia)) = resolve_ref(a, subject, resource, env, mut work_used, work_limit) else { return .Indeterminate }
+            let .Some(.Int(ib)) = resolve_ref(b, subject, resource, env, mut work_used, work_limit) else { return .Indeterminate }
             if ia > ib { .Match } else { .NoMatch }
         }
         .Gte(a, b) => {
-            let .Some(.Int(ia)) = resolve_ref(a, subject, resource, env) else { return .Indeterminate }
-            let .Some(.Int(ib)) = resolve_ref(b, subject, resource, env) else { return .Indeterminate }
+            let .Some(.Int(ia)) = resolve_ref(a, subject, resource, env, mut work_used, work_limit) else { return .Indeterminate }
+            let .Some(.Int(ib)) = resolve_ref(b, subject, resource, env, mut work_used, work_limit) else { return .Indeterminate }
             if ia >= ib { .Match } else { .NoMatch }
         }
         .Contains { list_ref, item_ref } => {
-            let .Some(.StrList(xs)) = resolve_ref(list_ref, subject, resource, env) else { return .Indeterminate }
-            let .Some(.Str(needle)) = resolve_ref(item_ref, subject, resource, env) else { return .Indeterminate }
+            let .Some(.StrList(xs)) = resolve_ref(list_ref, subject, resource, env, mut work_used, work_limit) else { return .Indeterminate }
+            let .Some(.Str(needle)) = resolve_ref(item_ref, subject, resource, env, mut work_used, work_limit) else { return .Indeterminate }
             for x in xs {
-                steps += 1
-                if steps > MAX_EVAL_STEPS {
+                work_used += 1
+                if work_used > work_limit {
                     return .Indeterminate
                 }
                 if x == needle {
@@ -349,10 +447,10 @@ priv fn eval_predicate_bounded(
             }
             let saw_indeterminate = false
             for p in preds {
-                match eval_predicate_bounded(p, subject, resource, env, depth + 1, mut steps) {
+                match eval_predicate_bounded(p, subject, resource, env, depth + 1, mut steps, mut work_used, work_limit) {
                     .NoMatch => return .NoMatch
                     .Indeterminate => {
-                        if steps > MAX_EVAL_STEPS {
+                        if steps > MAX_EVAL_STEPS || work_used > work_limit {
                             return .Indeterminate
                         }
                         saw_indeterminate = true
@@ -368,10 +466,10 @@ priv fn eval_predicate_bounded(
             }
             let saw_indeterminate = false
             for p in preds {
-                match eval_predicate_bounded(p, subject, resource, env, depth + 1, mut steps) {
+                match eval_predicate_bounded(p, subject, resource, env, depth + 1, mut steps, mut work_used, work_limit) {
                     .Match => return .Match
                     .Indeterminate => {
-                        if steps > MAX_EVAL_STEPS {
+                        if steps > MAX_EVAL_STEPS || work_used > work_limit {
                             return .Indeterminate
                         }
                         saw_indeterminate = true
@@ -382,7 +480,7 @@ priv fn eval_predicate_bounded(
             if saw_indeterminate { .Indeterminate } else { .NoMatch }
         }
         .Not(inner) => {
-            match eval_predicate_bounded(inner, subject, resource, env, depth + 1, mut steps) {
+            match eval_predicate_bounded(inner, subject, resource, env, depth + 1, mut steps, mut work_used, work_limit) {
                 .Match => .NoMatch
                 .NoMatch => .Match
                 .Indeterminate => .Indeterminate

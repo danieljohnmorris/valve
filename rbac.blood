@@ -168,26 +168,10 @@ pub fn RoleGraph.remove_link(mut g: RoleGraph, member: str, role: str, domain: s
     true
 }
 
-/// Collect outgoing links for `member` strictly in `domain` plus global `"*"` (zero cross-tenant scan).
-priv fn outgoing_for_domain(g: RoleGraph, member: str, domain: str) -> Vec<RoleLink> {
-    let exact = g.adj.lookup(AdjKey { member: member.clone(), domain: domain.clone() }) ?? []
-    if domain == "*" {
-        return exact
-    }
-    let global = g.adj.lookup(AdjKey { member: member.clone(), domain: "*" }) ?? []
-    if global.is_empty() {
-        return exact
-    }
-    let out = exact
-    for link in global {
-        out.push(link.clone())
-    }
-    out
-}
-
 /// Return the COMPLETE set of inherited `role:*` identifiers for `subject` inside `domain`
 /// (does NOT include `subject` itself, keeping principal and role namespaces strictly separated).
-/// Unrelated tenants' role links are never examined or charged against `max_edges`.
+/// Unrelated tenants' role links are never examined or charged against `max_edges`, and exact /
+/// global adjacency buckets are iterated by view without materializing temporary edge copies.
 pub fn RoleGraph.inherited_roles(g: RoleGraph, subject: str, domain: str) -> Vec<str> fails { Error } {
     let visited = Set.new<str>()
     let out: Vec<str> = []
@@ -199,22 +183,44 @@ pub fn RoleGraph.inherited_roles(g: RoleGraph, subject: str, domain: str) -> Vec
     while !frontier.is_empty() {
         let next: Vec<str> = []
         for cur in frontier {
-            let outgoing = outgoing_for_domain(g, cur, domain)
-            for link in outgoing {
-                edges_examined += 1
-                if edges_examined > g.max_edges {
-                    fail .BudgetExceeded(g.max_edges)
+            if g.adj.get_view(AdjKey { member: cur.clone(), domain: domain.clone() }) is .Some(exact) {
+                for link in exact {
+                    edges_examined += 1
+                    if edges_examined > g.max_edges {
+                        fail .BudgetExceeded(g.max_edges)
+                    }
+                    if !visited.contains(link.role) {
+                        if depth >= g.max_depth {
+                            fail .DepthExceeded(g.max_depth)
+                        }
+                        if visited.len() >= g.max_visited {
+                            fail .BudgetExceeded(g.max_visited)
+                        }
+                        visited.insert(link.role.clone())
+                        out.push(link.role.clone())
+                        next.push(link.role.clone())
+                    }
                 }
-                if !visited.contains(link.role) {
-                    if depth >= g.max_depth {
-                        fail .DepthExceeded(g.max_depth)
+            }
+            if domain != "*" {
+                if g.adj.get_view(AdjKey { member: cur.clone(), domain: "*" }) is .Some(global) {
+                    for link in global {
+                        edges_examined += 1
+                        if edges_examined > g.max_edges {
+                            fail .BudgetExceeded(g.max_edges)
+                        }
+                        if !visited.contains(link.role) {
+                            if depth >= g.max_depth {
+                                fail .DepthExceeded(g.max_depth)
+                            }
+                            if visited.len() >= g.max_visited {
+                                fail .BudgetExceeded(g.max_visited)
+                            }
+                            visited.insert(link.role.clone())
+                            out.push(link.role.clone())
+                            next.push(link.role.clone())
+                        }
                     }
-                    if visited.len() >= g.max_visited {
-                        fail .BudgetExceeded(g.max_visited)
-                    }
-                    visited.insert(link.role.clone())
-                    out.push(link.role.clone())
-                    next.push(link.role.clone())
                 }
             }
         }
@@ -236,8 +242,13 @@ pub fn RoleGraph.effective_roles(g: RoleGraph, subject: str, domain: str) -> Vec
 }
 
 /// Find the shortest role inheritance path from `subject` to `target_role` in `domain`
-/// using predecessor pointers and domain-isolated outgoing edges.
+/// using predecessor pointers and domain-isolated outgoing edges without cloning full buckets.
+/// Requires `target_role` to be a valid `role:*` identifier.
 pub fn RoleGraph.role_chain_explain(g: RoleGraph, subject: str, target_role: str, domain: str) -> RoleChainOutcome {
+    let valid_role = try { validate_role_ident("target_role", target_role)? }
+    if valid_role is .Err(_) {
+        return .NotFound
+    }
     if subject == target_role {
         return .Found([subject.clone()])
     }
@@ -253,26 +264,53 @@ pub fn RoleGraph.role_chain_explain(g: RoleGraph, subject: str, target_role: str
     while !frontier.is_empty() && !found {
         let next: Vec<str> = []
         for cur in frontier {
-            let outgoing = outgoing_for_domain(g, cur, domain)
-            for link in outgoing {
-                edges_examined += 1
-                if edges_examined > g.max_edges {
-                    return .BudgetExceeded(g.max_edges)
+            if g.adj.get_view(AdjKey { member: cur.clone(), domain: domain.clone() }) is .Some(exact) {
+                for link in exact {
+                    edges_examined += 1
+                    if edges_examined > g.max_edges {
+                        return .BudgetExceeded(g.max_edges)
+                    }
+                    if !visited.contains(link.role) {
+                        if depth >= g.max_depth {
+                            hit_depth = true
+                        } else {
+                            if visited.len() >= g.max_visited {
+                                return .BudgetExceeded(g.max_visited)
+                            }
+                            visited.insert(link.role.clone())
+                            parent.insert(link.role.clone(), cur.clone())
+                            if link.role == target_role {
+                                found = true
+                                break
+                            }
+                            next.push(link.role.clone())
+                        }
+                    }
                 }
-                if !visited.contains(link.role) {
-                    if depth >= g.max_depth {
-                        hit_depth = true
-                    } else {
-                        if visited.len() >= g.max_visited {
-                            return .BudgetExceeded(g.max_visited)
+            }
+            if !found && domain != "*" {
+                if g.adj.get_view(AdjKey { member: cur.clone(), domain: "*" }) is .Some(global) {
+                    for link in global {
+                        edges_examined += 1
+                        if edges_examined > g.max_edges {
+                            return .BudgetExceeded(g.max_edges)
                         }
-                        visited.insert(link.role.clone())
-                        parent.insert(link.role.clone(), cur.clone())
-                        if link.role == target_role {
-                            found = true
-                            break
+                        if !visited.contains(link.role) {
+                            if depth >= g.max_depth {
+                                hit_depth = true
+                            } else {
+                                if visited.len() >= g.max_visited {
+                                    return .BudgetExceeded(g.max_visited)
+                                }
+                                visited.insert(link.role.clone())
+                                parent.insert(link.role.clone(), cur.clone())
+                                if link.role == target_role {
+                                    found = true
+                                    break
+                                }
+                                next.push(link.role.clone())
+                            }
                         }
-                        next.push(link.role.clone())
                     }
                 }
             }

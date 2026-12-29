@@ -27,14 +27,26 @@ pub fn load_csv(mut e: Enforcer, csv: str) -> u64 fails { Error } {
     let seq = e.next_csv_seq
     let record_count: u64 = 0
 
-    let lines = csv.lines()
-    for idx in 0..lines.len() {
-        let line_no = idx + 1
-        let raw_line = lines[idx]
-        if raw_line.len() > MAX_CSV_LINE_BYTES {
+    let n = csv.len()
+    let pos: u64 = 0
+    let line_no: u64 = 0
+    while pos < n {
+        line_no += 1
+        let line_start = pos
+        while pos < n && csv.byte(pos) != 10 {
+            pos += 1
+        }
+        let line_end = pos
+        if pos < n && csv.byte(pos) == 10 {
+            pos += 1
+        }
+        if line_end > line_start && csv.byte(line_end - 1) == 13 {
+            line_end -= 1
+        }
+        if line_end - line_start > MAX_CSV_LINE_BYTES {
             fail .ParseError { line: line_no, message: "line exceeds MAX_CSV_LINE_BYTES ($MAX_CSV_LINE_BYTES)" }
         }
-        let trimmed = raw_line.trim()
+        let trimmed = csv[line_start..line_end].trim()
         if trimmed.is_empty() || trimmed.starts_with("#") {
             continue
         }

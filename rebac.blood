@@ -137,9 +137,9 @@ priv struct RuleKey {
     pub target_relation: str,
 }
 
-priv struct SearchNode {
-    pub key: SearchKey,
-    pub path: Vec<ProofStep>,
+priv struct ProofParent {
+    pub prev: SearchKey,
+    pub step: ProofStep,
 }
 
 /// Indexed, tenant-scoped Zanzibar-style ReBAC graph with cycle-safe, work-bounded BFS
@@ -391,6 +391,30 @@ pub fn RebacGraph.remove_rule(mut g: RebacGraph, rule: RelationRule) -> bool {
     true
 }
 
+priv fn reconstruct_proof(
+    start_key: SearchKey,
+    target_object: EntityRef,
+    target_relation: str,
+    end_key: SearchKey,
+    final_step: ProofStep,
+    parents: Map<SearchKey, ProofParent>,
+) -> Vec<ProofStep> {
+    let rev: Vec<ProofStep> = [final_step.clone()]
+    let cur = end_key.clone()
+    while cur != start_key {
+        let .Some(pp) = parents.lookup(cur) else { break }
+        rev.push(pp.step)
+        cur = pp.prev
+    }
+    rev.push(.Target { object: target_object.clone(), relation: target_relation.clone() })
+    let out = Vec.with_capacity<ProofStep>(rev.len())
+    let n = rev.len()
+    for i in 0..n {
+        out.push(rev[n - 1 - i].clone())
+    }
+    out
+}
+
 priv fn check_explain_with_budget(
     g: RebacGraph,
     tenant: str,
@@ -399,6 +423,7 @@ priv fn check_explain_with_budget(
     object: EntityRef,
     mut work_used: u64,
     work_limit: u64,
+    record_proof: bool,
 ) -> RebacOutcome {
     let q_ok = try {
         validate_concrete("tenant", tenant, 128)?
@@ -420,36 +445,43 @@ priv fn check_explain_with_budget(
     }
     let visited = Set.new<SearchKey>()
     visited.insert(start_key.clone())
-
-    let frontier: Vec<SearchNode> = [
-        SearchNode {
-            key: start_key
-            path: [.Target { object: object.clone(), relation: relation.clone() }]
-        }
-    ]
+    let parents = Map.new<SearchKey, ProofParent>()
+    let frontier: Vec<SearchKey> = [start_key.clone()]
 
     let depth: u64 = 0
     let hit_depth_limit = false
     while !frontier.is_empty() {
-        let next: Vec<SearchNode> = []
-        for node in frontier {
-            // 1. Indexed lookup for (tenant, object, relation) — unrelated tenants are never scanned.
-            let direct_tuples = g.tuple_index.lookup(node.key) ?? []
-            for t in direct_tuples {
-                work_used += 1
-                if work_used > work_limit {
-                    return .BudgetExceeded(work_limit)
-                }
-                match t.subject_relation {
-                    .None => {
+        let next: Vec<SearchKey> = []
+        for cur_key in frontier {
+            // 1. Indexed lookup for (tenant, object, relation) — scan direct (.None) grants
+            //    BEFORE expanding userset (.Some) edges so a direct grant is never masked by
+            //    budget exhaustion on sibling usersets.
+            if g.tuple_index.get_view(cur_key) is .Some(direct_tuples) {
+                for t in direct_tuples {
+                    if t.subject_relation is .None {
+                        work_used += 1
+                        if work_used > work_limit {
+                            return .BudgetExceeded(work_limit)
+                        }
                         let is_wild = g.allow_public_wildcard && t.subject.id == "*"
                         if t.subject.kind == subject.kind && (t.subject.id == subject.id || is_wild) {
-                            let p = node.path.clone()
-                            p.push(.Direct { subject: t.subject.clone(), is_public_wildcard: is_wild })
-                            return .Allowed(p)
+                            if !record_proof {
+                                return .Allowed([])
+                            }
+                            let final_step = ProofStep.Direct {
+                                subject: t.subject.clone()
+                                is_public_wildcard: is_wild
+                            }
+                            return .Allowed(reconstruct_proof(start_key, object, relation, cur_key, final_step, parents))
                         }
                     }
-                    .Some(srel) => {
+                }
+                for t in direct_tuples {
+                    if t.subject_relation is .Some(srel) {
+                        work_used += 1
+                        if work_used > work_limit {
+                            return .BudgetExceeded(work_limit)
+                        }
                         let nkey = SearchKey {
                             tenant: tenant.clone()
                             object_type: t.subject.kind.clone()
@@ -464,9 +496,16 @@ priv fn check_explain_with_budget(
                                     return .BudgetExceeded(g.max_visited)
                                 }
                                 visited.insert(nkey.clone())
-                                let p = node.path.clone()
-                                p.push(.Userset { subject: t.subject.clone(), subject_relation: srel.clone() })
-                                next.push(SearchNode { key: nkey, path: p })
+                                if record_proof {
+                                    parents.insert(nkey.clone(), ProofParent {
+                                        prev: cur_key.clone()
+                                        step: .Userset {
+                                            subject: t.subject.clone()
+                                            subject_relation: srel.clone()
+                                        }
+                                    })
+                                }
+                                next.push(nkey)
                             }
                         }
                     }
@@ -475,78 +514,88 @@ priv fn check_explain_with_budget(
 
             // 2. Indexed schema rewrite lookup for (object_type, relation).
             let rkey = RuleKey {
-                object_type: node.key.object_type.clone()
-                target_relation: node.key.relation.clone()
+                object_type: cur_key.object_type.clone()
+                target_relation: cur_key.relation.clone()
             }
-            let matching_rules = g.rule_index.lookup(rkey) ?? []
-            for rule in matching_rules {
-                work_used += 1
-                if work_used > work_limit {
-                    return .BudgetExceeded(work_limit)
-                }
-                match rule {
-                    .Implies { from_relation, .. } => {
-                        let nkey = SearchKey {
-                            tenant: tenant.clone()
-                            object_type: node.key.object_type.clone()
-                            object_id: node.key.object_id.clone()
-                            relation: from_relation.clone()
-                        }
-                        if !visited.contains(nkey) {
-                            if depth >= g.max_depth {
-                                hit_depth_limit = true
-                            } else {
-                                if visited.len() >= g.max_visited {
-                                    return .BudgetExceeded(g.max_visited)
-                                }
-                                visited.insert(nkey.clone())
-                                let p = node.path.clone()
-                                p.push(.Implies {
-                                    object: EntityRef.new(node.key.object_type, node.key.object_id)
-                                    from_relation: from_relation.clone()
-                                })
-                                next.push(SearchNode { key: nkey, path: p })
-                            }
-                        }
+            if g.rule_index.get_view(rkey) is .Some(matching_rules) {
+                for rule in matching_rules {
+                    work_used += 1
+                    if work_used > work_limit {
+                        return .BudgetExceeded(work_limit)
                     }
-                    .TupleToUserset { tupleset_relation, parent_type, computed_relation, .. } => {
-                        let pkey = SearchKey {
-                            tenant: tenant.clone()
-                            object_type: node.key.object_type.clone()
-                            object_id: node.key.object_id.clone()
-                            relation: tupleset_relation.clone()
-                        }
-                        let parent_tuples = g.tuple_index.lookup(pkey) ?? []
-                        for t in parent_tuples {
-                            work_used += 1
-                            if work_used > work_limit {
-                                return .BudgetExceeded(work_limit)
+                    match rule {
+                        .Implies { from_relation, .. } => {
+                            let nkey = SearchKey {
+                                tenant: tenant.clone()
+                                object_type: cur_key.object_type.clone()
+                                object_id: cur_key.object_id.clone()
+                                relation: from_relation.clone()
                             }
-                            if t.subject.kind == parent_type
-                                && t.subject.id != "*"
-                                && t.subject_relation is .None
-                            {
-                                let nkey = SearchKey {
-                                    tenant: tenant.clone()
-                                    object_type: t.subject.kind.clone()
-                                    object_id: t.subject.id.clone()
-                                    relation: computed_relation.clone()
-                                }
-                                if !visited.contains(nkey) {
-                                    if depth >= g.max_depth {
-                                        hit_depth_limit = true
-                                    } else {
-                                        if visited.len() >= g.max_visited {
-                                            return .BudgetExceeded(g.max_visited)
-                                        }
-                                        visited.insert(nkey.clone())
-                                        let p = node.path.clone()
-                                        p.push(.TupleToUserset {
-                                            tupleset_relation: tupleset_relation.clone()
-                                            parent: t.subject.clone()
-                                            computed_relation: computed_relation.clone()
+                            if !visited.contains(nkey) {
+                                if depth >= g.max_depth {
+                                    hit_depth_limit = true
+                                } else {
+                                    if visited.len() >= g.max_visited {
+                                        return .BudgetExceeded(g.max_visited)
+                                    }
+                                    visited.insert(nkey.clone())
+                                    if record_proof {
+                                        parents.insert(nkey.clone(), ProofParent {
+                                            prev: cur_key.clone()
+                                            step: .Implies {
+                                                object: EntityRef.new(cur_key.object_type, cur_key.object_id)
+                                                from_relation: from_relation.clone()
+                                            }
                                         })
-                                        next.push(SearchNode { key: nkey, path: p })
+                                    }
+                                    next.push(nkey)
+                                }
+                            }
+                        }
+                        .TupleToUserset { tupleset_relation, parent_type, computed_relation, .. } => {
+                            let pkey = SearchKey {
+                                tenant: tenant.clone()
+                                object_type: cur_key.object_type.clone()
+                                object_id: cur_key.object_id.clone()
+                                relation: tupleset_relation.clone()
+                            }
+                            if g.tuple_index.get_view(pkey) is .Some(parent_tuples) {
+                                for t in parent_tuples {
+                                    work_used += 1
+                                    if work_used > work_limit {
+                                        return .BudgetExceeded(work_limit)
+                                    }
+                                    if t.subject.kind == parent_type
+                                        && t.subject.id != "*"
+                                        && t.subject_relation is .None
+                                    {
+                                        let nkey = SearchKey {
+                                            tenant: tenant.clone()
+                                            object_type: t.subject.kind.clone()
+                                            object_id: t.subject.id.clone()
+                                            relation: computed_relation.clone()
+                                        }
+                                        if !visited.contains(nkey) {
+                                            if depth >= g.max_depth {
+                                                hit_depth_limit = true
+                                            } else {
+                                                if visited.len() >= g.max_visited {
+                                                    return .BudgetExceeded(g.max_visited)
+                                                }
+                                                visited.insert(nkey.clone())
+                                                if record_proof {
+                                                    parents.insert(nkey.clone(), ProofParent {
+                                                        prev: cur_key.clone()
+                                                        step: .TupleToUserset {
+                                                            tupleset_relation: tupleset_relation.clone()
+                                                            parent: t.subject.clone()
+                                                            computed_relation: computed_relation.clone()
+                                                        }
+                                                    })
+                                                }
+                                                next.push(nkey)
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -575,10 +624,10 @@ pub fn RebacGraph.check_explain(
     object: EntityRef,
 ) -> RebacOutcome {
     let work: u64 = 0
-    check_explain_with_budget(g, tenant, subject, relation, object, mut work, g.max_work)
+    check_explain_with_budget(g, tenant, subject, relation, object, mut work, g.max_work, true)
 }
 
-/// Fail-closed boolean ReBAC check (only `.Allowed(_)` returns `true`).
+/// Fail-closed boolean ReBAC check (only `.Allowed(_)` returns `true`; skips proof storage).
 pub fn RebacGraph.check(
     g: RebacGraph,
     tenant: str,
@@ -586,7 +635,8 @@ pub fn RebacGraph.check(
     relation: str,
     object: EntityRef,
 ) -> bool {
-    g.check_explain(tenant, subject, relation, object).is_allowed()
+    let work: u64 = 0
+    check_explain_with_budget(g, tenant, subject, relation, object, mut work, g.max_work, false).is_allowed()
 }
 
 /// List all distinct `object.id`s of `object_kind` within `tenant` for which `subject` has `relation`.
@@ -606,20 +656,21 @@ pub fn RebacGraph.list_objects(
     validate_concrete("object_kind", object_kind, 128)?
 
     let tk = TenantKindKey { tenant: tenant.clone(), object_kind: object_kind.clone() }
-    let candidates = g.tenant_objects.lookup(tk) ?? []
     let out: Vec<str> = []
     let total_work: u64 = 0
-    for obj in candidates {
-        total_work += 1
-        if total_work > g.max_work {
-            fail .BudgetExceeded(g.max_work)
-        }
-        match check_explain_with_budget(g, tenant, subject, relation, obj, mut total_work, g.max_work) {
-            .Allowed(_) => out.push(obj.id.clone())
-            .Denied => {}
-            .DepthExceeded(d) => fail .DepthExceeded(d)
-            .BudgetExceeded(b) => fail .BudgetExceeded(b)
-            .InvalidQuery(msg) => fail .InvalidRequest(msg)
+    if g.tenant_objects.get_view(tk) is .Some(candidates) {
+        for obj in candidates {
+            total_work += 1
+            if total_work > g.max_work {
+                fail .BudgetExceeded(g.max_work)
+            }
+            match check_explain_with_budget(g, tenant, subject, relation, obj, mut total_work, g.max_work, false) {
+                .Allowed(_) => out.push(obj.id.clone())
+                .Denied => {}
+                .DepthExceeded(d) => fail .DepthExceeded(d)
+                .BudgetExceeded(b) => fail .BudgetExceeded(b)
+                .InvalidQuery(msg) => fail .InvalidRequest(msg)
+            }
         }
     }
     out

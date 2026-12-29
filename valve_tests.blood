@@ -756,3 +756,82 @@ test "R3-M1 + R3-M2 + R3-M4: checked AttrBag builders, standalone ABAC step limi
         .Direct { subject: alice, is_public_wildcard: false },
     ])
 }
+
+test "Regression: ABAC 256-elem Contains no false-deny, StrList Eq budget, standalone validation, RBAC self-membership, ReBAC direct-before-userset" {
+    // Neon: 3 valid 256-element Contains predicates inside And must NOT exhaust MAX_EVAL_STEPS (512).
+    let list256: Vec<str> = []
+    for i in 0..255 {
+        list256.push("item_$i")
+    }
+    list256.push("target")
+    let bag_lists = AttrBag.new()
+        .try_with_list("l1", list256)?
+        .try_with_list("l2", list256)?
+        .try_with_list("l3", list256)?
+    let bag_sub = AttrBag.new().try_with_str("id", "target")?
+    let three_contains = Predicate.And([
+        .Contains { list_ref: .Resource("l1"), item_ref: .Subject("id") },
+        .Contains { list_ref: .Resource("l2"), item_ref: .Subject("id") },
+        .Contains { list_ref: .Resource("l3"), item_ref: .Subject("id") },
+    ])
+    validate_predicate(three_contains)?
+    assert eval_predicate(three_contains, bag_sub, bag_lists, AttrBag.new()) == .Match
+
+    // Astra #1: Eq/Neq on StrList charges element comparisons proportionally so 20x 256-elem
+    // equal-list comparisons exceed MAX_PREDICATE_WORK (4096) and fail closed as Indeterminate.
+    let eq_preds: Vec<Predicate> = []
+    for _ in 0..20 {
+        eq_preds.push(.Eq(.Resource("l1"), .Resource("l2")))
+    }
+    assert eval_predicate(.And(eq_preds), AttrBag.new(), bag_lists, AttrBag.new()) == .Indeterminate
+
+    // Astra #5: Standalone eval_predicate rejects > MAX_PREDICATE_NODES (257 nodes) and empty attr keys.
+    let preds256: Vec<Predicate> = []
+    for _ in 0..256 {
+        preds256.push(.Eq(.Lit(.Int(1)), .Lit(.Int(1))))
+    }
+    assert eval_predicate(.And(preds256), AttrBag.new(), AttrBag.new(), AttrBag.new()) == .Indeterminate
+    assert eval_predicate(
+        .Eq(.Subject(""), .Lit(.Str("x"))),
+        AttrBag.new().with_str("", "x"),
+        AttrBag.new(),
+        AttrBag.new(),
+    ) == .Indeterminate
+
+    // Astra #8: role_chain_explain must NOT report nonexistent self-membership for non-roles.
+    let empty_rg = RoleGraph.new()
+    assert empty_rg.role_chain_explain("alice", "alice", "org_1") == .NotFound
+    assert empty_rg.role_chain("alice", "alice", "org_1") is .None
+    assert empty_rg.role_chain_explain("role:admin", "role:admin", "org_1") == .Found(["role:admin"])
+
+    // Astra #2: RBAC global-role edge budget fails closed cleanly.
+    let global_rg = RoleGraph.with_work_limits(8, 100, 1)?
+    assert global_rg.add_link("alice", "role:g1", "*")?
+    assert global_rg.add_link("alice", "role:g2", "*")?
+    let g_err = try { global_rg.inherited_roles("alice", "org_1")? }
+    assert g_err is .Err(.BudgetExceeded(1))
+    assert global_rg.role_chain_explain("alice", "role:g2", "org_1") == .BudgetExceeded(1)
+
+    // Neon + Astra #3: ReBAC direct grant in same bucket wins BEFORE sibling userset expansion
+    // can hit max_visited = 1, and boolean check() agrees with check_explain().
+    let rg = RebacGraph.with_work_limits(8, 1, 100)?
+    let doc = EntityRef.new("doc", "1")
+    let alice = EntityRef.new("user", "alice")
+    let team1 = EntityRef.new("team", "t1")
+    let team2 = EntityRef.new("team", "t2")
+    // Insert usersets BEFORE the direct grant in the same (acme, doc, 1, viewer) bucket!
+    assert rg.add_tuple(Tuple.userset("acme", doc, "viewer", team1, "member"))?
+    assert rg.add_tuple(Tuple.userset("acme", doc, "viewer", team2, "member"))?
+    assert rg.add_tuple(Tuple.direct("acme", doc, "viewer", alice))?
+    assert rg.check("acme", alice, "viewer", doc)
+    assert rg.check_explain("acme", alice, "viewer", doc) == .Allowed([
+        .Target { object: doc, relation: "viewer" },
+        .Direct { subject: alice, is_public_wildcard: false },
+    ])
+
+    // Astra #7: incremental CSV scanner handles CRLF and blank/comment lines without full line Vec.
+    let e_csv = Enforcer.new()
+    let crlf_csv = "# comment\r\n\r\np, alice, org_1, /ok, read, allow\r\n\r\ng, alice, role:r1, org_1"
+    assert load_csv(mut e_csv, crlf_csv)? == 2
+    assert e_csv.enforce(Request.of(PolicyTarget { subject: "alice", domain: "org_1", object: "/ok", action: "read" }))
+}
