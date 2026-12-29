@@ -1041,3 +1041,181 @@ test "cedar DSL: adversarial atomicity, role-spoof rejection, syntax/comment/dep
     let bad_order = try { load_cedar("permit(action, principal, resource);")? }
     assert bad_order is .Err(.ParseError { .. })
 }
+
+test "cedar DSL: numeric ordering (<, <=, >, >=) and `has` attribute existence" {
+    let cedar = "
+        permit(principal, action == Action::\"withdraw\", resource)
+        when {
+            principal has mfa_ts
+            && resource has limit
+            && context.amount > 0
+            && context.amount <= 1000
+            && principal.level >= 2
+            && context.risk_score < 50
+            && !(principal has suspended_reason)
+        };
+    "
+    let e = load_cedar(cedar)?
+
+    let ok_req = Request {
+        subject: "alice"
+        domain: "bank"
+        object: "acct-1"
+        action: "withdraw"
+        subject_attrs: AttrBag.new().with_int("mfa_ts", 1700000).with_int("level", 2)
+        resource_attrs: AttrBag.new().with_int("limit", 1000)
+        env_attrs: AttrBag.new().with_int("amount", 1000).with_int("risk_score", 49)
+    }
+    assert e.enforce(ok_req)
+
+    // Missing `mfa_ts` -> `principal has mfa_ts` is NoMatch -> denied
+    let no_mfa_ts = Request {
+        subject: "alice"
+        domain: "bank"
+        object: "acct-1"
+        action: "withdraw"
+        subject_attrs: AttrBag.new().with_int("level", 2)
+        resource_attrs: AttrBag.new().with_int("limit", 1000)
+        env_attrs: AttrBag.new().with_int("amount", 500).with_int("risk_score", 10)
+    }
+    assert !e.enforce(no_mfa_ts)
+
+    // `principal has suspended_reason` is Match -> !(Match) is NoMatch -> denied
+    let has_susp = Request {
+        subject: "alice"
+        domain: "bank"
+        object: "acct-1"
+        action: "withdraw"
+        subject_attrs: AttrBag.new().with_int("mfa_ts", 1700000).with_int("level", 2).with_str("suspended_reason", "fraud")
+        resource_attrs: AttrBag.new().with_int("limit", 1000)
+        env_attrs: AttrBag.new().with_int("amount", 500).with_int("risk_score", 10)
+    }
+    assert !e.enforce(has_susp)
+
+    // Boundary failures on >, <=, >=, <
+    let over_limit = Request {
+        subject: "alice"
+        domain: "bank"
+        object: "acct-1"
+        action: "withdraw"
+        subject_attrs: AttrBag.new().with_int("mfa_ts", 1700000).with_int("level", 2)
+        resource_attrs: AttrBag.new().with_int("limit", 1000)
+        env_attrs: AttrBag.new().with_int("amount", 1001).with_int("risk_score", 10)
+    }
+    assert !e.enforce(over_limit)
+
+    let high_risk = Request {
+        subject: "alice"
+        domain: "bank"
+        object: "acct-1"
+        action: "withdraw"
+        subject_attrs: AttrBag.new().with_int("mfa_ts", 1700000).with_int("level", 2)
+        resource_attrs: AttrBag.new().with_int("limit", 1000)
+        env_attrs: AttrBag.new().with_int("amount", 100).with_int("risk_score", 50)
+    }
+    assert !e.enforce(high_risk)
+}
+
+test "property: domain-indexed Enforcer matches linear semantics across strategies and removals" {
+    verify.property(seed: 202601, trials: 150) { mut t =>
+        let strat_pick = t.pick(3)
+        let strategy = if strat_pick == 0 {
+            CombineStrategy.DenyOverrides
+        } else if strat_pick == 1 {
+            CombineStrategy.AllowOverrides
+        } else {
+            CombineStrategy.PriorityOrder
+        }
+        let e = Enforcer.with_strategy(strategy)
+        let doms = ["*", "t0", "t1", "t2"]
+        let subs = ["*", "alice", "bob"]
+        let objs = ["*", "/a", "/b"]
+        let acts = ["*", "read", "write"]
+
+        let n_rules = t.uint_span(1, 14)
+        for i in 0..n_rules {
+            let d = doms[t.pick(4)].clone()
+            let s = subs[t.pick(3)].clone()
+            let o = objs[t.pick(3)].clone()
+            let a = acts[t.pick(3)].clone()
+            let eff = if t.pick(2) == 0 { Effect.Allow } else { Effect.Deny }
+            let prio = t.uint_span(0, 5).to_i64() - 2
+            let r = PolicyRule {
+                id: "r$i"
+                subject: s
+                domain: d
+                object: o
+                action: a
+                effect: eff
+                priority: prio
+                condition: .None
+            }
+            let _ = try { e.add_policy(r)? }
+        }
+        // Randomly remove one rule to test index rebuild integrity
+        if n_rules > 2 {
+            let rem_id = "r${t.pick(n_rules)}"
+            let _ = e.remove_policy(rem_id)
+        }
+
+        let req_dom = doms[1 + t.pick(3)].clone()
+        let req_sub = subs[1 + t.pick(2)].clone()
+        let req_obj = objs[1 + t.pick(2)].clone()
+        let req_act = acts[1 + t.pick(2)].clone()
+        let req = Request.of(PolicyTarget {
+            subject: req_sub.clone()
+            domain: req_dom.clone()
+            object: req_obj.clone()
+            action: req_act.clone()
+        })
+
+        // Independent linear reference over e.rules_view()
+        let saw_allow = false
+        let saw_deny = false
+        let best_set = false
+        let best_prio: i64 = 0
+        let best_allow = false
+        for rule in e.rules_view() {
+            let hit = (rule.domain == "*" || rule.domain == req_dom)
+                && (rule.subject == "*" || rule.subject == req_sub)
+                && (rule.object == "*" || rule.object == req_obj)
+                && (rule.action == "*" || rule.action == req_act)
+            if hit {
+                if rule.effect == .Allow { saw_allow = true } else { saw_deny = true }
+                if !best_set || rule.priority < best_prio {
+                    best_set = true
+                    best_prio = rule.priority
+                    best_allow = rule.effect == .Allow
+                }
+            }
+        }
+        let expected = match strategy {
+            .DenyOverrides => saw_allow && !saw_deny
+            .AllowOverrides => saw_allow
+            .PriorityOrder => best_set && best_allow
+        }
+        let fast = e.enforce(req)
+        let explained = e.enforce_explain(req)
+        fast == expected && explained.allowed == expected
+    }
+}
+
+test "property: three-valued ABAC Has and Not(Indeterminate) laws" {
+    verify.property(seed: 202602, trials: 100) { mut t =>
+        let present = t.pick(2) == 1
+        let val = t.uint_span(0, 100).to_i64()
+        let bag = if present {
+            AttrBag.new().with_int("score", val)
+        } else {
+            AttrBag.new()
+        }
+        let has_res = eval_predicate(.Has(.Subject("score")), bag, AttrBag.new(), AttrBag.new())
+        let eq_res = eval_predicate(.Eq(.Subject("score"), .Lit(.Int(val))), bag, AttrBag.new(), AttrBag.new())
+        let not_eq = eval_predicate(.Not(.Eq(.Subject("score"), .Lit(.Int(val)))), bag, AttrBag.new(), AttrBag.new())
+        if present {
+            has_res == .Match && eq_res == .Match && not_eq == .NoMatch
+        } else {
+            has_res == .NoMatch && eq_res == .Indeterminate && not_eq == .Indeterminate
+        }
+    }
+}

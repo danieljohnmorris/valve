@@ -37,6 +37,10 @@ priv enum CedarTokKind {
     At,
     EqEq,
     NotEq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
     AndAnd,
     OrOr,
     Bang,
@@ -276,6 +280,16 @@ priv fn tokenize_cedar(src: str) -> Vec<CedarTok> fails { Error } {
                 push_tok(mut toks, .NotEq, line)?
                 continue
             }
+            if b == 60 && b2 == 61 {
+                pos += 2
+                push_tok(mut toks, .Lte, line)?
+                continue
+            }
+            if b == 62 && b2 == 61 {
+                pos += 2
+                push_tok(mut toks, .Gte, line)?
+                continue
+            }
             if b == 38 && b2 == 38 {
                 pos += 2
                 push_tok(mut toks, .AndAnd, line)?
@@ -299,6 +313,8 @@ priv fn tokenize_cedar(src: str) -> Vec<CedarTok> fails { Error } {
         if b == 46 { pos += 1; push_tok(mut toks, .Dot, line)?; continue }
         if b == 64 { pos += 1; push_tok(mut toks, .At, line)?; continue }
         if b == 33 { pos += 1; push_tok(mut toks, .Bang, line)?; continue }
+        if b == 60 { pos += 1; push_tok(mut toks, .Lt, line)?; continue }
+        if b == 62 { pos += 1; push_tok(mut toks, .Gt, line)?; continue }
         fail .ParseError { line: line, message: "unexpected character in Cedar policy" }
     }
     if n > line_start && n - line_start > MAX_CEDAR_LINE_BYTES {
@@ -312,6 +328,33 @@ priv struct CedarParser {
     toks: Vec<CedarTok>,
     pos: u64,
     nodes: u64,
+}
+
+priv fn CedarParser.peek_is(p: CedarParser, expected: CedarTokKind) -> bool {
+    if p.pos < p.toks.len() {
+        p.toks[p.pos].kind == expected
+    } else {
+        expected == .Eof
+    }
+}
+
+priv fn CedarParser.peek_line(p: CedarParser) -> u64 {
+    if p.pos < p.toks.len() {
+        p.toks[p.pos].line
+    } else {
+        1
+    }
+}
+
+priv fn CedarParser.peek_ident_eq(p: CedarParser, expected: str) -> bool {
+    if p.pos < p.toks.len() {
+        match p.toks[p.pos].kind {
+            .Ident(name) => name == expected
+            _ => false
+        }
+    } else {
+        false
+    }
 }
 
 priv fn CedarParser.peek(p: CedarParser) -> CedarTok {
@@ -536,11 +579,11 @@ priv fn CedarParser.parse_value_ref(mut p: CedarParser) -> ValueRef fails { Erro
 
 priv fn CedarParser.parse_or_expr(mut p: CedarParser, depth: u64) -> Predicate fails { Error } {
     if depth >= MAX_CEDAR_DEPTH {
-        fail .ParseError { line: p.peek().line, message: "Cedar expression exceeds MAX_CEDAR_DEPTH ($MAX_CEDAR_DEPTH)" }
+        fail .ParseError { line: p.peek_line(), message: "Cedar expression exceeds MAX_CEDAR_DEPTH ($MAX_CEDAR_DEPTH)" }
     }
     let first = p.parse_and_expr(depth + 1)?
     let items: Vec<Predicate> = [first]
-    while p.peek().kind == .OrOr {
+    while p.peek_is(.OrOr) {
         let t = p.bump()
         p.bump_node(t.line)?
         items.push(p.parse_and_expr(depth + 1)?)
@@ -554,11 +597,11 @@ priv fn CedarParser.parse_or_expr(mut p: CedarParser, depth: u64) -> Predicate f
 
 priv fn CedarParser.parse_and_expr(mut p: CedarParser, depth: u64) -> Predicate fails { Error } {
     if depth >= MAX_CEDAR_DEPTH {
-        fail .ParseError { line: p.peek().line, message: "Cedar expression exceeds MAX_CEDAR_DEPTH ($MAX_CEDAR_DEPTH)" }
+        fail .ParseError { line: p.peek_line(), message: "Cedar expression exceeds MAX_CEDAR_DEPTH ($MAX_CEDAR_DEPTH)" }
     }
     let first = p.parse_not_expr(depth + 1)?
     let items: Vec<Predicate> = [first]
-    while p.peek().kind == .AndAnd {
+    while p.peek_is(.AndAnd) {
         let t = p.bump()
         p.bump_node(t.line)?
         items.push(p.parse_not_expr(depth + 1)?)
@@ -572,9 +615,9 @@ priv fn CedarParser.parse_and_expr(mut p: CedarParser, depth: u64) -> Predicate 
 
 priv fn CedarParser.parse_not_expr(mut p: CedarParser, depth: u64) -> Predicate fails { Error } {
     if depth >= MAX_CEDAR_DEPTH {
-        fail .ParseError { line: p.peek().line, message: "Cedar expression exceeds MAX_CEDAR_DEPTH ($MAX_CEDAR_DEPTH)" }
+        fail .ParseError { line: p.peek_line(), message: "Cedar expression exceeds MAX_CEDAR_DEPTH ($MAX_CEDAR_DEPTH)" }
     }
-    if p.peek().kind == .Bang {
+    if p.peek_is(.Bang) {
         let t = p.bump()
         p.bump_node(t.line)?
         let inner = p.parse_not_expr(depth + 1)?
@@ -609,9 +652,39 @@ priv fn CedarParser.parse_primary_expr(mut p: CedarParser, depth: u64) -> Predic
         return inner
     }
     p.bump_node(t.line)?
+    // Support Cedar `has` attribute existence check: `principal has attr` / `resource has attr` / `context has attr`
+    if p.peek_ident_eq("principal") || p.peek_ident_eq("resource") || p.peek_ident_eq("context") {
+        if p.pos + 1 < p.toks.len() {
+            let is_has = match p.toks[p.pos + 1].kind {
+                .Ident(kw) => kw == "has"
+                _ => false
+            }
+            if is_has {
+                let target_tok = p.bump()
+                let _ = p.bump() // consume 'has'
+                let attr_tok = p.bump()
+                let attr_name = match attr_tok.kind {
+                    .Ident(a) => a
+                    .Str(a) => a
+                    _ => fail .ParseError { line: attr_tok.line, message: "expected attribute name after 'has'" }
+                }
+                let target_name = match target_tok.kind {
+                    .Ident(n) => n
+                    _ => ""
+                }
+                if target_name == "principal" {
+                    return .Has(.Subject(attr_name))
+                }
+                if target_name == "resource" {
+                    return .Has(.Resource(attr_name))
+                }
+                return .Has(.Env(attr_name))
+            }
+        }
+    }
     let lhs = p.parse_value_ref()?
     // Postfix `.contains(item_expr)` on attribute/list ref
-    if p.peek().kind == .Dot {
+    if p.peek_is(.Dot) {
         let _ = p.bump()
         let mtok = p.bump()
         if !is_contains_keyword(mtok) {
@@ -622,7 +695,7 @@ priv fn CedarParser.parse_primary_expr(mut p: CedarParser, depth: u64) -> Predic
         p.expect_kind(.RParen, "')' after '.contains(...)'")?
         return .Contains { list_ref: lhs, item_ref: item }
     }
-    // Comparison operators: ==, !=, in
+    // Comparison operators: ==, !=, <, <=, >, >=, in
     let op = p.peek()
     if op.kind == .EqEq {
         let _ = p.bump()
@@ -633,6 +706,26 @@ priv fn CedarParser.parse_primary_expr(mut p: CedarParser, depth: u64) -> Predic
         let _ = p.bump()
         let rhs = p.parse_value_ref()?
         return .Neq(lhs, rhs)
+    }
+    if op.kind == .Lt {
+        let _ = p.bump()
+        let rhs = p.parse_value_ref()?
+        return .Lt(lhs, rhs)
+    }
+    if op.kind == .Lte {
+        let _ = p.bump()
+        let rhs = p.parse_value_ref()?
+        return .Lte(lhs, rhs)
+    }
+    if op.kind == .Gt {
+        let _ = p.bump()
+        let rhs = p.parse_value_ref()?
+        return .Gt(lhs, rhs)
+    }
+    if op.kind == .Gte {
+        let _ = p.bump()
+        let rhs = p.parse_value_ref()?
+        return .Gte(lhs, rhs)
     }
     if is_in_keyword(op) {
         let _ = p.bump()

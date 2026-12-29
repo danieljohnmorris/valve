@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>valve v0.2.0 — Zero-Capability RBAC, ABAC, Cedar DSL & Zanzibar ReBAC Engine</title>
+  <title>valve v0.3.0 — Zero-Capability RBAC, ABAC, Cedar DSL & Zanzibar ReBAC Engine</title>
   <meta name="description" content="Pure-Blood, caps: [] RBAC, three-valued ABAC, Cedar-style policy DSL, and tenant-scoped Google Zanzibar-style ReBAC authorization engine for Blood v0.0.26.">
   <meta name="theme-color" content="#090909">
   <link rel="icon" href="drop.svg" type="image/svg+xml">
-  <meta property="og:title" content="valve v0.2.0">
+  <meta property="og:title" content="valve v0.3.0">
   <meta property="og:description" content="Pure-Blood, caps: [] RBAC, three-valued ABAC, Cedar-style policy DSL, and tenant-scoped Google Zanzibar-style ReBAC authorization engine for Blood v0.0.26.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -31,7 +31,7 @@
   </div>
   <header class="site-header">
     <div class="header-inner">
-      <a class="logo" href="index.html"><span>valve</span><span class="logo-ver">v0.2.0</span></a>
+      <a class="logo" href="index.html"><span>valve</span><span class="logo-ver">v0.3.0</span></a>
       <nav class="nav-links">
         <a href="index.html" class="current">Overview</a>
         <a href="#quickstart">Quickstart</a>
@@ -49,8 +49,8 @@
           <p class="lead">Pure-Blood, <code>caps: []</code>, zero-FFI <strong>RBAC, three-valued ABAC, and tenant-scoped Google Zanzibar ReBAC</strong> policy engine. Deterministic, indexed, cycle-safe, and fail-closed.</p>
           <div class="hero-actions">
             <div class="install-cmd">
-              <span>$ blood pkg add github:danieljohnmorris/valve@v0.2.0</span>
-              <button type="button" data-copy="blood pkg add github:danieljohnmorris/valve@v0.2.0">Copy</button>
+              <span>$ blood pkg add github:danieljohnmorris/valve@v0.3.0</span>
+              <button type="button" data-copy="blood pkg add github:danieljohnmorris/valve@v0.3.0">Copy</button>
             </div>
             <a class="btn-secondary" href="https://github.com/danieljohnmorris/valve">View source</a>
           </div>
@@ -59,7 +59,7 @@
           <li><span class="ledger-key">Capabilities</span><span class="ledger-val"><strong><code>caps: []</code></strong> · zero filesystem, network, clock, or FFI grants required</span></li>
           <li><span class="ledger-key">Throughput</span><span class="ledger-val"><strong>~2.72M ABAC ops/s</strong> · <strong>~1.08M 4-hop ReBAC ops/s</strong> · ~144k RBAC ops/s (M3 Max)</span></li>
           <li><span class="ledger-key">Security</span><span class="ledger-val"><strong>Fail-closed</strong> · 3-valued ABAC · <code>role:</code> namespace separation · tenant-isolated indexes</span></li>
-          <li><span class="ledger-key">Verification</span><span class="ledger-val"><strong>Linux CI</strong> · <code>0 lint findings</code> · 15/15 scrubbed release tests</span></li>
+          <li><span class="ledger-key">Verification</span><span class="ledger-val"><strong>Linux CI</strong> · <code>0 lint findings</code> · 18/18 scrubbed release tests + property verification</span></li>
         </ul>
       </div>
     </section>

@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.0 — 2026-12-29
+
+### Added
+- **Domain-indexed `Enforcer` evaluation:** `Enforcer` now indexes rules by `(domain, "*")` in ascending insertion order so `enforce` and `enforce_explain` skip unrelated tenants' rules in `O(1)` while preserving exact `DenyOverrides`, `AllowOverrides`, and `PriorityOrder` semantics.
+- **Cedar DSL numeric ordering & `has` existence checks:** Added `<`, `<=`, `>`, `>=` numeric comparisons and `principal|resource|context has <attr>` (`Predicate.Has`) with zero-clone `CedarParser` lookahead.
+- **Property-based verification (`pkg/verify`):** Added 150-trial differential property tests verifying domain-indexed `Enforcer` equivalence against a linear reference across all combining strategies and policy removals, plus 100-trial three-valued ABAC `Has`/`Not(Indeterminate)` property tests (18/18 tests).
+
 ## v0.2.0 — 2026-12-29
 
 ### Added

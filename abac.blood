@@ -167,6 +167,8 @@ pub enum Predicate {
     Gte(ValueRef, ValueRef),
     /// True if `list_ref` resolves to `AttrValue.StrList` containing `item_ref` (`AttrValue.Str`).
     Contains { list_ref: ValueRef, item_ref: ValueRef },
+    /// True if the referenced attribute key exists in the corresponding `AttrBag` (Cedar `has`).
+    Has(ValueRef),
     And(Vec<Predicate>),
     Or(Vec<Predicate>),
     Not(Predicate),
@@ -219,6 +221,12 @@ priv fn validate_predicate_rec(pred: Predicate, depth: u64, mut nodes: u64) fail
         .Gt(a, b) => { validate_value_ref(a)?; validate_value_ref(b)? }
         .Gte(a, b) => { validate_value_ref(a)?; validate_value_ref(b)? }
         .Contains { list_ref, item_ref } => { validate_value_ref(list_ref)?; validate_value_ref(item_ref)? }
+        .Has(attr_ref) => {
+            validate_value_ref(attr_ref)?
+            if attr_ref is .Lit(_) {
+                fail .InvalidPredicate("Predicate.Has requires an attribute reference (Subject, Resource, or Env), not a literal")
+            }
+        }
         .And(ps) => {
             if ps.is_empty() {
                 fail .InvalidPredicate("Predicate.And must not be empty")
@@ -440,6 +448,32 @@ priv fn eval_predicate_bounded(
                 }
             }
             .NoMatch
+        }
+        .Has(attr_ref) => {
+            match attr_ref {
+                .Subject(k) => {
+                    if k.is_empty() || k.len() > MAX_ATTR_KEY_LEN {
+                        return .Indeterminate
+                    }
+                    let .Some(val) = subject.attrs.get_view(k) else { return .NoMatch }
+                    if attr_value_within_bounds(val) { .Match } else { .Indeterminate }
+                }
+                .Resource(k) => {
+                    if k.is_empty() || k.len() > MAX_ATTR_KEY_LEN {
+                        return .Indeterminate
+                    }
+                    let .Some(val) = resource.attrs.get_view(k) else { return .NoMatch }
+                    if attr_value_within_bounds(val) { .Match } else { .Indeterminate }
+                }
+                .Env(k) => {
+                    if k.is_empty() || k.len() > MAX_ATTR_KEY_LEN {
+                        return .Indeterminate
+                    }
+                    let .Some(val) = env.attrs.get_view(k) else { return .NoMatch }
+                    if attr_value_within_bounds(val) { .Match } else { .Indeterminate }
+                }
+                .Lit(_) => .Indeterminate
+            }
         }
         .And(preds) => {
             if preds.is_empty() {

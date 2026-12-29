@@ -17,13 +17,13 @@
 - **Indexed, tenant-scoped Zanzibar ReBAC (`RebacGraph`):** Typed `EntityRef` (`kind:id`) tuples indexed by `(tenant, object, relation)` so unrelated tenants' tuples are never scanned during `check_explain` or `list_objects`, shared `Implies` and typed `TupleToUserset` schema rewrites, explicit opt-in direct public wildcards (`set_public_wildcards(true)`), structured `ProofStep` traces, explicit `RebacOutcome`, and fallible `list_objects` (never silently truncates).
 - **Field-specific selectors & ReDoS-proof matcher:** Install-time validated selectors for subjects, domains, canonical path patterns (`/api/v1/*`, `/orgs/:org_id/members`), opaque object IDs, and iterative worst-case `O(N * M)` action globs (`read:*`).
 - **Conflict resolution & explainability:** `DenyOverrides` (default), `AllowOverrides`, and `PriorityOrder`, with allocation-lean `enforce` and full-trace `enforce_explain`.
-- **Transactional Cedar-style policy DSL (`load_cedar_into` / `load_cedar`):** Additive policy frontend supporting `@id("...")`, `permit(...)` / `forbid(...)`, `principal` / `action` / `resource` (`==`, `in`, unconstrained), `when { ... }` / `unless { ... }` (`&&`, `||`, `!`, `==`, `!=`, `in`, `.contains(...)`, `principal.*` / `resource.*` / `context.*` refs), `//` and `/* */` comments, and strict bounded parsing compiling directly into `PolicyRule` + three-valued `Predicate` with fail-closed deny overrides.
+- **Transactional Cedar-style policy DSL (`load_cedar_into` / `load_cedar`):** Additive policy frontend supporting `@id("...")`, `permit(...)` / `forbid(...)`, `principal` / `action` / `resource` (`==`, `in`, unconstrained), `when { ... }` / `unless { ... }` (`&&`, `||`, `!`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `has`, `.contains(...)`, `principal.*` / `resource.*` / `context.*` refs), `//` and `/* */` comments, and strict bounded parsing compiling directly into `PolicyRule` + three-valued `Predicate` with fail-closed deny overrides.
 - **Transactional CSV interchange (`load_csv` / `dump_csv`):** Strict 6-field `p` and 4-field `g` records with pre-commit staging, collision-safe ID allocation, and infallible commit. `dump_csv` refuses to silently strip ABAC conditions, non-zero priorities, or non-default strategies.
 
 ## Install
 
 ```sh
-blood pkg add github:danieljohnmorris/valve@v0.2.0
+blood pkg add github:danieljohnmorris/valve@v0.3.0
 ```
 
 Or in `package.blood`:
@@ -32,7 +32,7 @@ Or in `package.blood`:
 deps: [
     Dep {
         name: "valve"
-        source: .Git { url: "https://github.com/danieljohnmorris/valve.git", tag: "v0.2.0" }
+        source: .Git { url: "https://github.com/danieljohnmorris/valve.git", tag: "v0.3.0" }
         caps: []
     }
 ]

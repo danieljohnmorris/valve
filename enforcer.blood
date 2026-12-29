@@ -100,6 +100,10 @@ priv enum RuleMatch {
 pub struct Enforcer {
     priv rules: Vec<PolicyRule>,
     priv rule_ids: Set<str>,
+    /// Per-domain rule index lists (exact tenant domain + `"*"` global bucket), kept strictly
+    /// ascending by insertion index so evaluation skips unrelated tenants in O(1) while
+    /// preserving exact insertion order.
+    priv domain_index: Map<str, Vec<u64>>,
     pub roles: RoleGraph,
     pub strategy: CombineStrategy,
     priv next_csv_seq: u64,
@@ -109,6 +113,7 @@ pub fn Enforcer.new() -> Enforcer {
     Enforcer {
         rules: []
         rule_ids: Set.new<str>()
+        domain_index: Map.new<str, Vec<u64>>()
         roles: RoleGraph.new()
         strategy: .DenyOverrides
         next_csv_seq: 1
@@ -119,6 +124,7 @@ pub fn Enforcer.with_strategy(strategy: CombineStrategy) -> Enforcer {
     Enforcer {
         rules: []
         rule_ids: Set.new<str>()
+        domain_index: Map.new<str, Vec<u64>>()
         roles: RoleGraph.new()
         strategy: strategy
         next_csv_seq: 1
@@ -146,10 +152,59 @@ priv fn validate_policy_rule(rule: PolicyRule) fails { Error } {
 }
 
 /// Infallible insert of a pre-validated, duplicate-checked policy rule (used by `add_policy`
-/// and atomic `load_csv` commit).
+/// and atomic `load_csv` / `load_cedar_into` commits).
 priv fn insert_validated_policy(mut e: Enforcer, rule: PolicyRule) {
+    let idx = e.rules.len()
     e.rule_ids.insert(rule.id.clone())
+    let dom = rule.domain.clone()
     e.rules.push(rule.clone())
+    let bucket = e.domain_index.lookup(dom) ?? []
+    bucket.push(idx)
+    e.domain_index.insert(dom, bucket)
+}
+
+priv fn rebuild_domain_index(mut e: Enforcer) {
+    let next_idx = Map.new<str, Vec<u64>>()
+    for i in 0..e.rules.len() {
+        let dom = e.rules[i].domain.clone()
+        let bucket = next_idx.lookup(dom) ?? []
+        bucket.push(i)
+        next_idx.insert(dom, bucket)
+    }
+    e.domain_index = next_idx
+}
+
+/// Merge candidate rule indices for `domain` and global `"*"` in strict ascending insertion order.
+priv fn candidate_rule_indices(e: Enforcer, domain: str) -> Vec<u64> {
+    let exact: Vec<u64> = e.domain_index.lookup(domain) ?? []
+    let global: Vec<u64> = e.domain_index.lookup("*") ?? []
+    if exact.is_empty() {
+        return global
+    }
+    if global.is_empty() {
+        return exact
+    }
+    let out = Vec.with_capacity<u64>(exact.len() + global.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < exact.len() && j < global.len() {
+        if exact[i] < global[j] {
+            out.push(exact[i])
+            i += 1
+        } else {
+            out.push(global[j])
+            j += 1
+        }
+    }
+    while i < exact.len() {
+        out.push(exact[i])
+        i += 1
+    }
+    while j < global.len() {
+        out.push(global[j])
+        j += 1
+    }
+    out
 }
 
 /// Add a validated policy rule. O(1) duplicate-ID check; rejects invalid selectors, invalid
@@ -178,6 +233,7 @@ pub fn Enforcer.remove_policy(mut e: Enforcer, rule_id: str) -> bool {
         }
     }
     e.rules = kept
+    rebuild_domain_index(mut e)
     true
 }
 
@@ -301,7 +357,9 @@ pub fn Enforcer.enforce(e: Enforcer, req: Request) -> bool {
     let best_prio_allow = false
     let work_used: u64 = 0
 
-    for rule in e.rules {
+    let candidates = candidate_rule_indices(e, req.domain)
+    for idx in candidates {
+        let rule = e.rules[idx]
         match rule_matches(rule, req, inherited_set, mut work_used, MAX_ENFORCE_WORK) {
             .NoMatch => {}
             .Indeterminate => {
@@ -374,7 +432,9 @@ pub fn Enforcer.enforce_explain(e: Enforcer, req: Request) -> Decision {
     let best_prio_sub: str = ""
     let work_used: u64 = 0
 
-    for rule in e.rules {
+    let candidates = candidate_rule_indices(e, req.domain)
+    for idx in candidates {
+        let rule = e.rules[idx]
         match rule_matches(rule, req, inherited_set, mut work_used, MAX_ENFORCE_WORK) {
             .NoMatch => {}
             .Indeterminate => {
