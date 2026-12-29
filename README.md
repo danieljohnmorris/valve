@@ -21,12 +21,20 @@
 
 ## Install
 
-Add `valve` to your `package.blood`:
+```sh
+blood pkg add github:danieljohnmorris/valve@v0.1.0
+```
+
+Or in `package.blood`:
 
 ```blood
-deps: {
-    valve: { git: "https://github.com/danieljohnmorris/valve" }
-}
+deps: [
+    Dep {
+        name: "valve"
+        source: .Git { url: "https://github.com/danieljohnmorris/valve.git", tag: "v0.1.0" }
+        caps: []
+    }
+]
 ```
 
 ## Quick start
@@ -113,6 +121,16 @@ assert !g.check("other_corp", alice, "viewer", doc42)
 | [matcher.blood](./matcher.blood) | `is_canonical_path`, `is_valid_path_pattern`, `match_object`, `match_action`, `match_domain` |
 | [codec.blood](./codec.blood) | `load_csv`, `dump_csv`, `MAX_CSV_BYTES`, `MAX_CSV_RECORDS` |
 | [error.blood](./error.blood) | `ROLE_PREFIX`, `Error`, `Effect`, `CombineStrategy` |
+
+## Benchmarks
+
+Measured with `blood run --release` on Apple M3 Max (single-threaded, `blood 0.0.26`):
+
+| Workload | Throughput | Latency |
+| :--- | ---: | ---: |
+| **ABAC `enforce`** (3-clause three-valued predicate + `/docs/:id`) | **~2,720,000 ops/s** | ~0.37 µs/op |
+| **Zanzibar ReBAC 4-hop `check`** (503 tuples across 501 tenants) | **~1,084,000 ops/s** | ~0.92 µs/op |
+| **Multi-tenant RBAC `enforce`** (50 rules, 3-hop role chain, `/docs/*`) | **~144,000 ops/s** | ~6.9 µs/op |
 
 ## Verification
 
