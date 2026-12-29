@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>valve v0.1.0 — Zero-Capability RBAC, ABAC & Zanzibar ReBAC Engine</title>
   <meta name="description" content="Pure-Blood, caps: [] RBAC, three-valued ABAC, and tenant-scoped Google Zanzibar-style ReBAC authorization engine for Blood v0.0.26.">
+  <meta name="theme-color" content="#090909">
+  <link rel="icon" href="drop.svg" type="image/svg+xml">
   <meta property="og:title" content="valve v0.1.0">
   <meta property="og:description" content="Pure-Blood, caps: [] RBAC, three-valued ABAC, and tenant-scoped Google Zanzibar-style ReBAC authorization engine for Blood v0.0.26.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -13,11 +15,17 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+  <svg width="0" height="0" class="ink-defs" aria-hidden="true">
+    <filter id="bs-stamp-ink" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="7" result="n"></feTurbulence>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="2.6" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+    </filter>
+  </svg>
   <div class="stack-bar">
     <div class="stack-bar-inner">
       <span class="stack-brand"><span class="stack-dot"></span>Blood Production Stack</span>
       <nav class="stack-links">
-        <a href="https://danieljohnmorris.github.io/blood-jobs/">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/" class="active">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/">blood-mw</a> <a href="https://blood.so">blood.so</a>
+        <a href="https://danieljohnmorris.github.io/blood-jobs/">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/" class="active">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/">blood-mw</a> <a href="https://blood.so">blood.so</a> <a href="https://blood-lang.org">blood-lang.org</a>
       </nav>
     </div>
   </div>
@@ -27,7 +35,7 @@
       <nav class="nav-links">
         <a href="index.html" class="current">Overview</a>
         <a href="#quickstart">Quickstart</a>
-        <a href="#guarantees">Security &amp; Guarantees</a>
+        <a href="#guarantees">Guarantees</a>
         <a href="https://github.com/danieljohnmorris/valve" class="nav-cta">GitHub</a>
       </nav>
     </div>
@@ -37,7 +45,7 @@
     <section class="hero">
       <div class="container hero-grid">
         <div>
-          <h1>Authorization that runs anywhere, with zero host capabilities.</h1>
+          <h1>Authorization with <span class="ink-stamp">zero capabilities</span>.</h1>
           <p class="lead">Pure-Blood, <code>caps: []</code>, zero-FFI <strong>RBAC, three-valued ABAC, and tenant-scoped Google Zanzibar ReBAC</strong> policy engine. Deterministic, indexed, cycle-safe, and fail-closed.</p>
           <div class="hero-actions">
             <div class="install-cmd">
@@ -51,7 +59,7 @@
           <li><span class="ledger-key">Capabilities</span><span class="ledger-val"><strong><code>caps: []</code></strong> · zero filesystem, network, clock, or FFI grants required</span></li>
           <li><span class="ledger-key">Throughput</span><span class="ledger-val"><strong>~2.72M ABAC ops/s</strong> · <strong>~1.08M 4-hop ReBAC ops/s</strong> · ~144k RBAC ops/s (M3 Max)</span></li>
           <li><span class="ledger-key">Security</span><span class="ledger-val"><strong>Fail-closed</strong> · 3-valued ABAC · <code>role:</code> namespace separation · tenant-isolated indexes</span></li>
-          <li><span class="ledger-key">Audit &amp; CI</span><span class="ledger-val"><strong>4× Astra 6.3 rounds</strong> · 0 Critical · 0 High · <code>0 lint findings</code> · 11/11 scrubbed tests</span></li>
+          <li><span class="ledger-key">Verification</span><span class="ledger-val"><strong>Linux + macOS CI</strong> · <code>0 lint findings</code> · 11/11 scrubbed release tests</span></li>
         </ul>
       </div>
     </section>
@@ -110,23 +118,23 @@ let cond = valve.Predicate.And([
       <div class="bar-row"><div class="bar-label">Zanzibar ReBAC 4-hop check (503 tuples)</div><div class="bar-track"><div class="bar-fill" style="width:40%"></div></div><div class="bar-val">~1,084,000 ops/s</div></div>
       <div class="bar-row"><div class="bar-label">Multi-tenant RBAC (50 rules, 3-hop)</div><div class="bar-track"><div class="bar-fill" style="width:10%"></div></div><div class="bar-val">~144,000 ops/s</div></div>
 
-      <h2 id="guarantees">Verified Guarantees</h2>
+      <h2 id="guarantees">Guarantees</h2>
       <div class="table-wrap">
         <table>
           <thead>
             <tr><th>Guarantee</th><th>Implementation</th><th>Status</th></tr>
           </thead>
           <tbody>
-            <tr><td><strong>Zero Capabilities</strong></td><td>Declared <code>caps: []</code> — safe for servers, CLIs, and WASM</td><td><span class="badge-ok">Verified</span></td></tr>
-            <tr><td><strong>Three-Valued ABAC</strong></td><td><code>Not(Indeterminate) == Indeterminate</code>; indeterminate Deny always fails closed</td><td><span class="badge-ok">Verified</span></td></tr>
-            <tr><td><strong>Domain-Isolated Budgets</strong></td><td>Unrelated tenants never share RBAC or ReBAC traversal work</td><td><span class="badge-ok">Verified</span></td></tr>
-            <tr><td><strong>Atomic CSV Codec</strong></td><td>Pre-commit staging + infallible commit + lossless export guard</td><td><span class="badge-ok">Verified</span></td></tr>
+            <tr><td><strong>Zero Capabilities</strong></td><td>Declared <code>caps: []</code> — safe for servers, CLIs, and WASM</td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>Three-Valued ABAC</strong></td><td><code>Not(Indeterminate) == Indeterminate</code>; indeterminate Deny always fails closed</td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>Domain-Isolated Budgets</strong></td><td>Unrelated tenants never share RBAC or ReBAC traversal work</td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>Atomic CSV Codec</strong></td><td>Pre-commit staging + infallible commit + lossless export guard</td><td><span class="badge-ok">Tested</span></td></tr>
           </tbody>
         </table>
       </div>
 
       <div class="callout">
-        <strong>Verification command:</strong> Run <code>blood check --all-errors &amp;&amp; blood lint &amp;&amp; blood test &amp;&amp; BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release</code> to reproduce every check locally on Blood <code>v0.0.26</code>.
+        <strong>Reproduce locally:</strong> <code>blood check --all-errors &amp;&amp; blood lint &amp;&amp; blood test &amp;&amp; BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release</code> on Blood <code>v0.0.26</code>.
       </div>
     </div>
   </main>
