@@ -351,7 +351,7 @@ tr:last-child td { border-bottom: none; }
 
 a.stack-brand { text-decoration: none; color: var(--ink-muted); transition: color 120ms ease; }
 a.stack-brand:hover { color: var(--ink); }
-.stack-icon { color: var(--accent); flex-shrink: 0; }
+.stack-icon { color: var(--red); flex-shrink: 0; }
 
 /* Editorial 3-column footer */
 .site-footer {
@@ -373,7 +373,7 @@ a.stack-brand:hover { color: var(--ink); }
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  font-family: var(--mono);
+  font-family: var(--font-mono);
   font-size: 15px;
   font-weight: 700;
   color: var(--ink);
@@ -391,7 +391,7 @@ a.stack-brand:hover { color: var(--ink); }
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-family: var(--mono);
+  font-family: var(--font-mono);
   font-size: 12.5px;
   color: var(--ink-muted);
   text-decoration: none;
@@ -402,10 +402,10 @@ a.stack-brand:hover { color: var(--ink); }
 }
 .footer-author:hover {
   color: var(--ink);
-  border-color: var(--accent);
+  border-color: var(--red);
 }
 .footer-heading {
-  font-family: var(--mono);
+  font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.08em;
@@ -427,7 +427,7 @@ a.stack-brand:hover { color: var(--ink); }
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-family: var(--mono);
+  font-family: var(--font-mono);
   font-size: 12.5px;
   color: var(--ink-muted);
   text-decoration: none;
@@ -437,11 +437,12 @@ a.stack-brand:hover { color: var(--ink); }
 .footer-link.active { color: var(--ink); font-weight: 600; }
 .footer-link.active::before {
   content: "";
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--accent);
+  width: 9px;
+  height: 11px;
   flex-shrink: 0;
+  background: var(--red);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 15'%3E%3Cpath d='M6 0.5C6 0.5 0.75 6.4 0.75 9.75a5.25 5.25 0 0 0 10.5 0C11.25 6.4 6 0.5 6 0.5z'/%3E%3C/svg%3E") no-repeat center / contain;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 15'%3E%3Cpath d='M6 0.5C6 0.5 0.75 6.4 0.75 9.75a5.25 5.25 0 0 0 10.5 0C11.25 6.4 6 0.5 6 0.5z'/%3E%3C/svg%3E") no-repeat center / contain;
 }
 .footer-bottom {
   max-width: var(--max-w);
