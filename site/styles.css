@@ -348,3 +348,7 @@ tr:last-child td { border-bottom: none; }
   .bar-row { grid-template-columns: 1fr; gap: 6px; }
   .bar-val { text-align: left; }
 }
+
+a.stack-brand { text-decoration: none; color: var(--ink-muted); transition: color 120ms ease; }
+a.stack-brand:hover { color: var(--ink); }
+.stack-icon { color: var(--accent); flex-shrink: 0; }
