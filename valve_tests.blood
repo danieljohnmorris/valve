@@ -835,3 +835,209 @@ test "Regression: ABAC 256-elem Contains no false-deny, StrList Eq budget, stand
     assert load_csv(mut e_csv, crlf_csv)? == 2
     assert e_csv.enforce(Request.of(PolicyTarget { subject: "alice", domain: "org_1", object: "/ok", action: "read" }))
 }
+
+test "cedar DSL: permit/forbid, principal/action/resource (==, in, unconstrained), comments, and fail-closed deny override" {
+    let e = Enforcer.new()
+    assert e.add_role("alice", "role:editor", "*")?
+    assert e.add_role("bob", "role:admin", "*")?
+
+    let cedar = "
+        // Line comment with permit(principal, action, resource);
+        /* Multi-line comment
+           with forbid(...) and \"quotes\" */
+        @id(\"allow-editors\")
+        permit(
+            principal in Role::\"editor\",
+            action in [Action::\"read\", Action::\"write\"],
+            resource in Folder::\"docs\"
+        ) when {
+            context.mfa == true && !(resource.classification == \"secret\")
+        } unless {
+            principal.suspended == true
+        };
+
+        @id(\"forbid-delete-archived\")
+        forbid(
+            principal,
+            action == Action::\"delete\",
+            resource
+        ) when {
+            resource.archived == true
+        };
+
+        @id(\"allow-admin-all\")
+        permit(
+            principal in Role::\"admin\",
+            action,
+            resource
+        );
+    "
+    let loaded = load_cedar_into(mut e, cedar)?
+    assert loaded == 4
+    assert e.rule_count() == 4
+
+    let docs_parents: Vec<str> = ["Folder::docs"]
+    let ok_req = Request {
+        subject: "alice"
+        domain: "acme"
+        object: "doc-1"
+        action: "write"
+        subject_attrs: AttrBag.new().with_bool("suspended", false)
+        resource_attrs: AttrBag.new().with_list("parents", docs_parents).with_str("classification", "internal")
+        env_attrs: AttrBag.new().with_bool("mfa", true)
+    }
+    assert e.enforce(ok_req)
+
+    // Missing MFA attribute -> Indeterminate -> denied (fails closed)
+    let no_mfa = Request {
+        subject: "alice"
+        domain: "acme"
+        object: "doc-1"
+        action: "read"
+        subject_attrs: AttrBag.new().with_bool("suspended", false)
+        resource_attrs: AttrBag.new().with_list("parents", docs_parents).with_str("classification", "internal")
+        env_attrs: AttrBag.new()
+    }
+    assert !e.enforce(no_mfa)
+
+    // `unless` trigger: suspended == true -> denied
+    let suspended = Request {
+        subject: "alice"
+        domain: "acme"
+        object: "doc-1"
+        action: "read"
+        subject_attrs: AttrBag.new().with_bool("suspended", true)
+        resource_attrs: AttrBag.new().with_list("parents", docs_parents).with_str("classification", "internal")
+        env_attrs: AttrBag.new().with_bool("mfa", true)
+    }
+    assert !e.enforce(suspended)
+
+    // Missing `unless` attribute -> Not(Indeterminate) == Indeterminate -> fails closed
+    let missing_susp = Request {
+        subject: "alice"
+        domain: "acme"
+        object: "doc-1"
+        action: "read"
+        subject_attrs: AttrBag.new()
+        resource_attrs: AttrBag.new().with_list("parents", docs_parents).with_str("classification", "internal")
+        env_attrs: AttrBag.new().with_bool("mfa", true)
+    }
+    assert !e.enforce(missing_susp)
+
+    // `forbid` overrides admin `permit` when resource.archived == true
+    let admin_del_archived = Request {
+        subject: "bob"
+        domain: "acme"
+        object: "doc-2"
+        action: "delete"
+        subject_attrs: AttrBag.new()
+        resource_attrs: AttrBag.new().with_bool("archived", true)
+        env_attrs: AttrBag.new()
+    }
+    assert !e.enforce(admin_del_archived)
+
+    // Missing `forbid` condition attribute -> Indeterminate on Deny -> fails closed!
+    let admin_del_unknown = Request {
+        subject: "bob"
+        domain: "acme"
+        object: "doc-2"
+        action: "delete"
+        subject_attrs: AttrBag.new()
+        resource_attrs: AttrBag.new()
+        env_attrs: AttrBag.new()
+    }
+    assert !e.enforce(admin_del_unknown)
+
+    // Explicitly non-archived -> admin permit wins
+    let admin_del_live = Request {
+        subject: "bob"
+        domain: "acme"
+        object: "doc-2"
+        action: "delete"
+        subject_attrs: AttrBag.new()
+        resource_attrs: AttrBag.new().with_bool("archived", false)
+        env_attrs: AttrBag.new()
+    }
+    assert e.enforce(admin_del_live)
+}
+
+test "cedar DSL: expression operators (||, !=, in list, .contains, ints, escapes, bare bool)" {
+    let cedar = "
+        permit(principal == User::\"carol\", action == Action::\"export\", resource == \"/reports/q4\")
+        when {
+            (principal.tier == \"gold\" || context.override == true)
+            && principal.region in [\"eu\", \"us\"]
+            && resource.tags.contains(\"approved\")
+            && principal.clearance != 0
+            && context.note == \"ok\\nline\"
+        };
+    "
+    let e = load_cedar(cedar)?
+    let req = Request {
+        subject: "carol"
+        domain: "acme"
+        object: "/reports/q4"
+        action: "export"
+        subject_attrs: AttrBag.new().with_str("tier", "gold").with_str("region", "eu").with_int("clearance", 3)
+        resource_attrs: AttrBag.new().with_list("tags", ["approved", "finance"])
+        env_attrs: AttrBag.new().with_bool("override", false).with_str("note", "ok\nline")
+    }
+    assert e.enforce(req)
+
+    let bad_region = Request {
+        subject: "carol"
+        domain: "acme"
+        object: "/reports/q4"
+        action: "export"
+        subject_attrs: AttrBag.new().with_str("tier", "gold").with_str("region", "ap").with_int("clearance", 3)
+        resource_attrs: AttrBag.new().with_list("tags", ["approved"])
+        env_attrs: AttrBag.new().with_bool("override", false).with_str("note", "ok\nline")
+    }
+    assert !e.enforce(bad_region)
+}
+
+test "cedar DSL: adversarial atomicity, role-spoof rejection, syntax/comment/depth bounds" {
+    let e = Enforcer.new()
+    assert load_cedar_into(mut e, "@id(\"base\") permit(principal == User::\"alice\", action == \"read\", resource == \"/a\");")? == 1
+
+    // Duplicate @id fails atomically (0 new rules added).
+    let dup = try {
+        load_cedar_into(mut e, "@id(\"new-ok\") permit(principal, action, resource); @id(\"base\") forbid(principal, action, resource);")?
+    }
+    assert dup is .Err(.InvalidPolicy(_))
+    assert e.rule_count() == 1
+
+    // Role prefix spoofing via User::"role:admin" rejected.
+    let spoof = try {
+        load_cedar_into(mut e, "permit(principal == User::\"role:admin\", action, resource);")?
+    }
+    assert spoof is .Err(.ParseError { .. })
+    assert e.rule_count() == 1
+
+    // Unterminated block comment & string rejected.
+    let bad_comment = try { load_cedar("/* unclosed")? }
+    assert bad_comment is .Err(.ParseError { .. })
+    let bad_str = try { load_cedar("permit(principal == \"unclosed, action, resource);")? }
+    assert bad_str is .Err(.ParseError { .. })
+    let bad_esc = try { load_cedar("permit(principal == \"bad\\q\", action, resource);")? }
+    assert bad_esc is .Err(.ParseError { .. })
+
+    // Deep nesting rejected at MAX_CEDAR_DEPTH.
+    let open = ""
+    let close = ""
+    for _ in 0..40 {
+        open = "$open("
+        close = "$close)"
+    }
+    let deep = "permit(principal, action, resource) when { ${open}principal.ok == true${close} };"
+    let deep_res = try { load_cedar(deep)? }
+    assert deep_res is .Err(.ParseError { .. })
+
+    // Empty `in []` rejected.
+    let empty_in = try { load_cedar("permit(principal, action in [], resource);")? }
+    assert empty_in is .Err(.ParseError { .. })
+
+    // Invalid action / principal order rejected.
+    let bad_order = try { load_cedar("permit(action, principal, resource);")? }
+    assert bad_order is .Err(.ParseError { .. })
+}

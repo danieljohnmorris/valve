@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>valve v0.1.0 — Zero-Capability RBAC, ABAC & Zanzibar ReBAC Engine</title>
-  <meta name="description" content="Pure-Blood, caps: [] RBAC, three-valued ABAC, and tenant-scoped Google Zanzibar-style ReBAC authorization engine for Blood v0.0.26.">
+  <title>valve v0.2.0 — Zero-Capability RBAC, ABAC, Cedar DSL & Zanzibar ReBAC Engine</title>
+  <meta name="description" content="Pure-Blood, caps: [] RBAC, three-valued ABAC, Cedar-style policy DSL, and tenant-scoped Google Zanzibar-style ReBAC authorization engine for Blood v0.0.26.">
   <meta name="theme-color" content="#090909">
   <link rel="icon" href="drop.svg" type="image/svg+xml">
-  <meta property="og:title" content="valve v0.1.0">
-  <meta property="og:description" content="Pure-Blood, caps: [] RBAC, three-valued ABAC, and tenant-scoped Google Zanzibar-style ReBAC authorization engine for Blood v0.0.26.">
+  <meta property="og:title" content="valve v0.2.0">
+  <meta property="og:description" content="Pure-Blood, caps: [] RBAC, three-valued ABAC, Cedar-style policy DSL, and tenant-scoped Google Zanzibar-style ReBAC authorization engine for Blood v0.0.26.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
@@ -31,7 +31,7 @@
   </div>
   <header class="site-header">
     <div class="header-inner">
-      <a class="logo" href="index.html"><span>valve</span><span class="logo-ver">v0.1.0</span></a>
+      <a class="logo" href="index.html"><span>valve</span><span class="logo-ver">v0.2.0</span></a>
       <nav class="nav-links">
         <a href="index.html" class="current">Overview</a>
         <a href="#quickstart">Quickstart</a>
@@ -49,8 +49,8 @@
           <p class="lead">Pure-Blood, <code>caps: []</code>, zero-FFI <strong>RBAC, three-valued ABAC, and tenant-scoped Google Zanzibar ReBAC</strong> policy engine. Deterministic, indexed, cycle-safe, and fail-closed.</p>
           <div class="hero-actions">
             <div class="install-cmd">
-              <span>$ blood pkg add github:danieljohnmorris/valve@v0.1.0</span>
-              <button type="button" data-copy="blood pkg add github:danieljohnmorris/valve@v0.1.0">Copy</button>
+              <span>$ blood pkg add github:danieljohnmorris/valve@v0.2.0</span>
+              <button type="button" data-copy="blood pkg add github:danieljohnmorris/valve@v0.2.0">Copy</button>
             </div>
             <a class="btn-secondary" href="https://github.com/danieljohnmorris/valve">View source</a>
           </div>
@@ -59,7 +59,7 @@
           <li><span class="ledger-key">Capabilities</span><span class="ledger-val"><strong><code>caps: []</code></strong> · zero filesystem, network, clock, or FFI grants required</span></li>
           <li><span class="ledger-key">Throughput</span><span class="ledger-val"><strong>~2.72M ABAC ops/s</strong> · <strong>~1.08M 4-hop ReBAC ops/s</strong> · ~144k RBAC ops/s (M3 Max)</span></li>
           <li><span class="ledger-key">Security</span><span class="ledger-val"><strong>Fail-closed</strong> · 3-valued ABAC · <code>role:</code> namespace separation · tenant-isolated indexes</span></li>
-          <li><span class="ledger-key">Verification</span><span class="ledger-val"><strong>Linux + macOS CI</strong> · <code>0 lint findings</code> · 11/11 scrubbed release tests</span></li>
+          <li><span class="ledger-key">Verification</span><span class="ledger-val"><strong>Linux CI</strong> · <code>0 lint findings</code> · 15/15 scrubbed release tests</span></li>
         </ul>
       </div>
     </section>
@@ -68,11 +68,24 @@
       <h2 id="quickstart">Quickstart</h2>
       <div class="code-tabs">
         <div class="tab-bar" role="tablist">
-          <button class="tab-btn" role="tab" aria-selected="true" data-tab="rbac">Multi-Tenant RBAC</button>
+          <button class="tab-btn" role="tab" aria-selected="true" data-tab="cedar">Cedar DSL</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="rbac">Multi-Tenant RBAC</button>
           <button class="tab-btn" role="tab" aria-selected="false" data-tab="rebac">Zanzibar ReBAC</button>
           <button class="tab-btn" role="tab" aria-selected="false" data-tab="abac">Three-Valued ABAC</button>
         </div>
-        <div class="tab-panel active" data-panel="rbac">
+        <div class="tab-panel active" data-panel="cedar">
+<pre>@id(&quot;allow-editors&quot;)
+permit(
+    principal in Role::&quot;editor&quot;,
+    action in [Action::&quot;read&quot;, Action::&quot;write&quot;],
+    resource in Folder::&quot;docs&quot;
+) when {
+    context.mfa == true &amp;&amp; !(resource.classification == &quot;secret&quot;)
+} unless {
+    principal.suspended == true
+};</pre>
+        </div>
+        <div class="tab-panel" data-panel="rbac">
 <pre>let e = valve.Enforcer.new()
 e.add_role(&quot;alice&quot;, &quot;role:admin&quot;, &quot;org_1&quot;)?
 e.add_role(&quot;role:admin&quot;, &quot;role:editor&quot;, &quot;org_1&quot;)?
@@ -129,6 +142,7 @@ let cond = valve.Predicate.And([
             <tr><td><strong>Three-Valued ABAC</strong></td><td><code>Not(Indeterminate) == Indeterminate</code>; indeterminate Deny always fails closed</td><td><span class="badge-ok">Tested</span></td></tr>
             <tr><td><strong>Domain-Isolated Budgets</strong></td><td>Unrelated tenants never share RBAC or ReBAC traversal work</td><td><span class="badge-ok">Tested</span></td></tr>
             <tr><td><strong>Atomic CSV Codec</strong></td><td>Pre-commit staging + infallible commit + lossless export guard</td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>Cedar-Style Policy DSL</strong></td><td>Bounded lexer/parser/compiler into <code>PolicyRule</code> + 3-valued <code>Predicate</code></td><td><span class="badge-ok">Tested</span></td></tr>
           </tbody>
         </table>
       </div>

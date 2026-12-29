@@ -1,0 +1,923 @@
+namespace valve
+
+/// Maximum Cedar policy document size accepted by `load_cedar_into` (1 MiB).
+pub const MAX_CEDAR_BYTES: u64 = 1_048_576
+/// Maximum byte length of a single line in a Cedar policy document.
+pub const MAX_CEDAR_LINE_BYTES: u64 = 4096
+/// Maximum lexer tokens permitted in one Cedar policy document.
+pub const MAX_CEDAR_TOKENS: u64 = 65_536
+/// Maximum expanded `PolicyRule` count emitted by a single `load_cedar_into` call.
+pub const MAX_CEDAR_POLICIES: u64 = 10_000
+/// Maximum expression nesting depth in `when` / `unless` clauses.
+pub const MAX_CEDAR_DEPTH: u64 = 32
+/// Maximum AST nodes produced by one `when` / `unless` condition expression.
+pub const MAX_CEDAR_EXPR_NODES: u64 = 256
+/// Maximum elements permitted in a Cedar list literal (`[...]`).
+pub const MAX_CEDAR_LIST_LEN: u64 = 256
+/// Maximum byte length of a single string literal.
+pub const MAX_CEDAR_STR_LEN: u64 = 4096
+/// Maximum byte length of an identifier or entity type name.
+pub const MAX_CEDAR_IDENT_LEN: u64 = 128
+
+@derive(Eq, Show)
+priv enum CedarTokKind {
+    Ident(str),
+    Str(str),
+    Int(i64),
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Semi,
+    ColonColon,
+    Dot,
+    At,
+    EqEq,
+    NotEq,
+    AndAnd,
+    OrOr,
+    Bang,
+    Eof,
+}
+
+@derive(Eq, Show)
+priv struct CedarTok {
+    kind: CedarTokKind,
+    line: u64,
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ascii_ident_cont(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn parse_u64_digits(src: str, start: u64, end: u64, line: u64, negative: bool) -> i64 fails { Error } {
+    if start >= end {
+        fail .ParseError { line: line, message: "empty integer literal" }
+    }
+    let acc: u64 = 0
+    // Max magnitude: 9223372036854775807 for positive, 9223372036854775808 for negative.
+    let limit: u64 = if negative { 9_223_372_036_854_775_808 } else { 9_223_372_036_854_775_807 }
+    for i in start..end {
+        let d = (src.byte(i) - 48).to_u64()
+        if acc > (limit - d) / 10 {
+            fail .ParseError { line: line, message: "integer literal overflows i64" }
+        }
+        acc = acc * 10 + d
+    }
+    if negative {
+        if acc == 9_223_372_036_854_775_808 {
+            return -9_223_372_036_854_775_807 - 1
+        }
+        return -(acc.to_i64())
+    }
+    acc.to_i64()
+}
+
+priv fn push_tok(mut toks: Vec<CedarTok>, kind: CedarTokKind, line: u64) fails { Error } {
+    if toks.len() >= MAX_CEDAR_TOKENS {
+        fail .ParseError { line: line, message: "Cedar policy exceeds MAX_CEDAR_TOKENS ($MAX_CEDAR_TOKENS)" }
+    }
+    toks.push(CedarTok { kind: kind.clone(), line: line })
+}
+
+priv fn tokenize_cedar(src: str) -> Vec<CedarTok> fails { Error } {
+    let n = src.len()
+    if n > MAX_CEDAR_BYTES {
+        fail .ParseError { line: 1, message: "Cedar policy exceeds MAX_CEDAR_BYTES ($MAX_CEDAR_BYTES)" }
+    }
+    let toks: Vec<CedarTok> = []
+    let pos: u64 = 0
+    let line: u64 = 1
+    let line_start: u64 = 0
+
+    while pos < n {
+        if pos - line_start > MAX_CEDAR_LINE_BYTES {
+            fail .ParseError { line: line, message: "line exceeds MAX_CEDAR_LINE_BYTES ($MAX_CEDAR_LINE_BYTES)" }
+        }
+        let b = src.byte(pos)
+        // Whitespace
+        if b == 32 || b == 9 || b == 13 {
+            pos += 1
+            continue
+        }
+        if b == 10 {
+            pos += 1
+            line += 1
+            line_start = pos
+            continue
+        }
+        // Reject raw control chars
+        if b < 32 || b == 127 {
+            fail .ParseError { line: line, message: "forbidden control character in Cedar policy" }
+        }
+        // Comments: // ... or /* ... */
+        if b == 47 && pos + 1 < n && src.byte(pos + 1) == 47 {
+            pos += 2
+            while pos < n && src.byte(pos) != 10 {
+                if pos - line_start > MAX_CEDAR_LINE_BYTES {
+                    fail .ParseError { line: line, message: "line exceeds MAX_CEDAR_LINE_BYTES ($MAX_CEDAR_LINE_BYTES)" }
+                }
+                let cb = src.byte(pos)
+                if cb < 32 && cb != 9 && cb != 13 {
+                    fail .ParseError { line: line, message: "forbidden control character in comment" }
+                }
+                if cb == 127 {
+                    fail .ParseError { line: line, message: "forbidden control character in comment" }
+                }
+                pos += 1
+            }
+            continue
+        }
+        if b == 47 && pos + 1 < n && src.byte(pos + 1) == 42 {
+            let comment_line = line
+            pos += 2
+            let closed = false
+            while pos + 1 < n {
+                if pos - line_start > MAX_CEDAR_LINE_BYTES {
+                    fail .ParseError { line: line, message: "line exceeds MAX_CEDAR_LINE_BYTES ($MAX_CEDAR_LINE_BYTES)" }
+                }
+                let cb = src.byte(pos)
+                if cb == 10 {
+                    pos += 1
+                    line += 1
+                    line_start = pos
+                    continue
+                }
+                if (cb < 32 && cb != 9 && cb != 13) || cb == 127 {
+                    fail .ParseError { line: line, message: "forbidden control character in block comment" }
+                }
+                if cb == 42 && src.byte(pos + 1) == 47 {
+                    pos += 2
+                    closed = true
+                    break
+                }
+                pos += 1
+            }
+            if !closed {
+                fail .ParseError { line: comment_line, message: "unterminated block comment" }
+            }
+            continue
+        }
+        // String literal "..."
+        if b == 34 {
+            let str_line = line
+            pos += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while pos < n {
+                if pos - line_start > MAX_CEDAR_LINE_BYTES {
+                    fail .ParseError { line: str_line, message: "line exceeds MAX_CEDAR_LINE_BYTES ($MAX_CEDAR_LINE_BYTES)" }
+                }
+                let cb = src.byte(pos)
+                if cb == 34 {
+                    pos += 1
+                    closed = true
+                    break
+                }
+                if cb == 10 || cb == 13 || cb < 32 || cb == 127 {
+                    fail .ParseError { line: str_line, message: "invalid character or newline in string literal" }
+                }
+                if cb == 92 {
+                    if pos + 1 >= n {
+                        fail .ParseError { line: str_line, message: "unterminated escape sequence" }
+                    }
+                    let esc = src.byte(pos + 1)
+                    if esc == 34 {
+                        buf.push_byte(34)
+                    } else if esc == 92 {
+                        buf.push_byte(92)
+                    } else if esc == 110 {
+                        buf.push_byte(10)
+                    } else if esc == 114 {
+                        buf.push_byte(13)
+                    } else if esc == 116 {
+                        buf.push_byte(9)
+                    } else {
+                        fail .ParseError { line: str_line, message: "unsupported escape sequence in string literal" }
+                    }
+                    pos += 2
+                } else {
+                    buf.push_byte(cb)
+                    pos += 1
+                }
+                if buf.len() > MAX_CEDAR_STR_LEN {
+                    fail .ParseError { line: str_line, message: "string literal exceeds MAX_CEDAR_STR_LEN ($MAX_CEDAR_STR_LEN)" }
+                }
+            }
+            if !closed {
+                fail .ParseError { line: str_line, message: "unterminated string literal" }
+            }
+            let s = buf.to_str() catch {
+                _ => fail .ParseError { line: str_line, message: "string literal is not valid UTF-8" }
+            }
+            push_tok(mut toks, .Str(s), str_line)?
+            continue
+        }
+        // Signed negative integer literal: '-' followed by digit
+        if b == 45 && pos + 1 < n && is_ascii_digit(src.byte(pos + 1)) {
+            let start = pos + 1
+            pos = start
+            while pos < n && is_ascii_digit(src.byte(pos)) {
+                pos += 1
+            }
+            let val = parse_u64_digits(src, start, pos, line, true)?
+            push_tok(mut toks, .Int(val), line)?
+            continue
+        }
+        // Unsigned integer literal
+        if is_ascii_digit(b) {
+            let start = pos
+            while pos < n && is_ascii_digit(src.byte(pos)) {
+                pos += 1
+            }
+            let val = parse_u64_digits(src, start, pos, line, false)?
+            push_tok(mut toks, .Int(val), line)?
+            continue
+        }
+        // Identifier / keyword
+        if is_ascii_alpha(b) {
+            let start = pos
+            while pos < n && is_ascii_ident_cont(src.byte(pos)) {
+                pos += 1
+            }
+            if pos - start > MAX_CEDAR_IDENT_LEN {
+                fail .ParseError { line: line, message: "identifier exceeds MAX_CEDAR_IDENT_LEN ($MAX_CEDAR_IDENT_LEN)" }
+            }
+            let ident = src[start..pos]
+            push_tok(mut toks, .Ident(ident.clone()), line)?
+            continue
+        }
+        // Two-character operators
+        if pos + 1 < n {
+            let b2 = src.byte(pos + 1)
+            if b == 58 && b2 == 58 {
+                pos += 2
+                push_tok(mut toks, .ColonColon, line)?
+                continue
+            }
+            if b == 61 && b2 == 61 {
+                pos += 2
+                push_tok(mut toks, .EqEq, line)?
+                continue
+            }
+            if b == 33 && b2 == 61 {
+                pos += 2
+                push_tok(mut toks, .NotEq, line)?
+                continue
+            }
+            if b == 38 && b2 == 38 {
+                pos += 2
+                push_tok(mut toks, .AndAnd, line)?
+                continue
+            }
+            if b == 124 && b2 == 124 {
+                pos += 2
+                push_tok(mut toks, .OrOr, line)?
+                continue
+            }
+        }
+        // Single-character punctuation
+        if b == 40 { pos += 1; push_tok(mut toks, .LParen, line)?; continue }
+        if b == 41 { pos += 1; push_tok(mut toks, .RParen, line)?; continue }
+        if b == 123 { pos += 1; push_tok(mut toks, .LBrace, line)?; continue }
+        if b == 125 { pos += 1; push_tok(mut toks, .RBrace, line)?; continue }
+        if b == 91 { pos += 1; push_tok(mut toks, .LBracket, line)?; continue }
+        if b == 93 { pos += 1; push_tok(mut toks, .RBracket, line)?; continue }
+        if b == 44 { pos += 1; push_tok(mut toks, .Comma, line)?; continue }
+        if b == 59 { pos += 1; push_tok(mut toks, .Semi, line)?; continue }
+        if b == 46 { pos += 1; push_tok(mut toks, .Dot, line)?; continue }
+        if b == 64 { pos += 1; push_tok(mut toks, .At, line)?; continue }
+        if b == 33 { pos += 1; push_tok(mut toks, .Bang, line)?; continue }
+        fail .ParseError { line: line, message: "unexpected character in Cedar policy" }
+    }
+    if n > line_start && n - line_start > MAX_CEDAR_LINE_BYTES {
+        fail .ParseError { line: line, message: "line exceeds MAX_CEDAR_LINE_BYTES ($MAX_CEDAR_LINE_BYTES)" }
+    }
+    toks.push(CedarTok { kind: .Eof, line: line })
+    toks
+}
+
+priv struct CedarParser {
+    toks: Vec<CedarTok>,
+    pos: u64,
+    nodes: u64,
+}
+
+priv fn CedarParser.peek(p: CedarParser) -> CedarTok {
+    if p.pos < p.toks.len() {
+        p.toks[p.pos].clone()
+    } else {
+        CedarTok { kind: .Eof, line: 1 }
+    }
+}
+
+priv fn CedarParser.bump(mut p: CedarParser) -> CedarTok {
+    let t = p.peek()
+    if p.pos < p.toks.len() {
+        p.pos += 1
+    }
+    t
+}
+
+priv fn CedarParser.bump_node(mut p: CedarParser, line: u64) fails { Error } {
+    p.nodes += 1
+    if p.nodes > MAX_CEDAR_EXPR_NODES {
+        fail .ParseError { line: line, message: "Cedar condition exceeds MAX_CEDAR_EXPR_NODES ($MAX_CEDAR_EXPR_NODES)" }
+    }
+}
+
+priv fn CedarParser.expect_ident(mut p: CedarParser, expected: str) fails { Error } {
+    let t = p.bump()
+    match t.kind {
+        .Ident(name) => {
+            if name != expected {
+                fail .ParseError { line: t.line, message: "expected '$expected', got '$name'" }
+            }
+        }
+        _ => fail .ParseError { line: t.line, message: "expected '$expected'" }
+    }
+}
+
+priv fn CedarParser.expect_kind(mut p: CedarParser, expected: CedarTokKind, label: str) fails { Error } {
+    let t = p.bump()
+    if t.kind != expected {
+        fail .ParseError { line: t.line, message: "expected $label" }
+    }
+}
+
+@derive(Eq, Show)
+priv struct CedarEntity {
+    type_name: str,
+    id: str,
+}
+
+/// Parse either `Type::"id"` or `"id"`.
+priv fn CedarParser.parse_entity(mut p: CedarParser) -> CedarEntity fails { Error } {
+    let t = p.bump()
+    match t.kind {
+        .Str(id) => CedarEntity { type_name: "", id: id }
+        .Ident(ty) => {
+            p.expect_kind(.ColonColon, "'::'")?
+            let id_tok = p.bump()
+            match id_tok.kind {
+                .Str(id) => CedarEntity { type_name: ty, id: id }
+                _ => fail .ParseError { line: id_tok.line, message: "expected string entity id after '::'" }
+            }
+        }
+        _ => fail .ParseError { line: t.line, message: "expected entity reference (Type::\"id\" or \"id\")" }
+    }
+}
+
+priv fn CedarParser.parse_entity_list(mut p: CedarParser) -> Vec<CedarEntity> fails { Error } {
+    let start_tok = p.bump()
+    if start_tok.kind != .LBracket {
+        fail .ParseError { line: start_tok.line, message: "expected '['" }
+    }
+    let items: Vec<CedarEntity> = []
+    if p.peek().kind == .RBracket {
+        fail .ParseError { line: p.peek().line, message: "empty entity list '[]' is not allowed" }
+    }
+    while true {
+        if items.len() >= MAX_CEDAR_LIST_LEN {
+            fail .ParseError { line: p.peek().line, message: "entity list exceeds MAX_CEDAR_LIST_LEN ($MAX_CEDAR_LIST_LEN)" }
+        }
+        items.push(p.parse_entity()?)
+        match p.peek().kind {
+            .Comma => {
+                let _ = p.bump()
+            }
+            .RBracket => {
+                let _ = p.bump()
+                return items
+            }
+            _ => fail .ParseError { line: p.peek().line, message: "expected ',' or ']' in entity list" }
+        }
+    }
+    items
+}
+
+priv fn map_principal_eq(ent: CedarEntity, line: u64) -> str fails { Error } {
+    if ent.id.is_empty() {
+        fail .ParseError { line: line, message: "principal id must not be empty" }
+    }
+    if ent.id.starts_with(ROLE_PREFIX) {
+        fail .ParseError { line: line, message: "principal id must not use reserved prefix '$ROLE_PREFIX'" }
+    }
+    if ent.type_name == "Role" || ent.type_name == "Group" {
+        return "$ROLE_PREFIX${ent.id}"
+    }
+    ent.id.clone()
+}
+
+priv fn map_principal_in(ent: CedarEntity, line: u64) -> str fails { Error } {
+    if ent.id.is_empty() {
+        fail .ParseError { line: line, message: "principal group/role id must not be empty" }
+    }
+    if ent.id.starts_with(ROLE_PREFIX) {
+        fail .ParseError { line: line, message: "role/group id must not already include prefix '$ROLE_PREFIX'" }
+    }
+    if ent.type_name == "User" {
+        fail .ParseError { line: line, message: "principal 'in' selector must reference a Role or Group entity, not User" }
+    }
+    "$ROLE_PREFIX${ent.id}"
+}
+
+priv fn map_action_ent(ent: CedarEntity, line: u64) -> str fails { Error } {
+    if ent.id.is_empty() {
+        fail .ParseError { line: line, message: "action id must not be empty" }
+    }
+    ent.id.clone()
+}
+
+priv fn map_resource_eq(ent: CedarEntity, line: u64) -> str fails { Error } {
+    if ent.id.is_empty() {
+        fail .ParseError { line: line, message: "resource id must not be empty" }
+    }
+    ent.id.clone()
+}
+
+priv fn entity_canonical_str(ent: CedarEntity) -> str {
+    if ent.type_name.is_empty() {
+        ent.id.clone()
+    } else {
+        "${ent.type_name}::${ent.id}"
+    }
+}
+
+/// Parse a `ValueRef` (`principal.<attr>`, `resource.<attr>`, `context.<attr>`, string/int/bool/list lit, or entity ref).
+priv fn CedarParser.parse_value_ref(mut p: CedarParser) -> ValueRef fails { Error } {
+    let t = p.peek()
+    match t.kind {
+        .Str(s) => {
+            let _ = p.bump()
+            .Lit(.Str(s))
+        }
+        .Int(v) => {
+            let _ = p.bump()
+            .Lit(.Int(v))
+        }
+        .LBracket => {
+            let _ = p.bump()
+            let vals: Vec<str> = []
+            if p.peek().kind != .RBracket {
+                while true {
+                    if vals.len() >= MAX_CEDAR_LIST_LEN {
+                        fail .ParseError { line: p.peek().line, message: "list literal exceeds MAX_CEDAR_LIST_LEN ($MAX_CEDAR_LIST_LEN)" }
+                    }
+                    let it = p.bump()
+                    match it.kind {
+                        .Str(s) => vals.push(s)
+                        .Ident(ty) => {
+                            if ty == "true" || ty == "false" {
+                                fail .ParseError { line: it.line, message: "string list elements must be strings or entity refs" }
+                            }
+                            p.expect_kind(.ColonColon, "'::'")?
+                            let idt = p.bump()
+                            match idt.kind {
+                                .Str(id) => vals.push("${ty}::$id")
+                                _ => fail .ParseError { line: idt.line, message: "expected string id after '::'" }
+                            }
+                        }
+                        _ => fail .ParseError { line: it.line, message: "expected string or entity ref in list literal" }
+                    }
+                    match p.peek().kind {
+                        .Comma => { let _ = p.bump() }
+                        .RBracket => { let _ = p.bump(); break }
+                        _ => fail .ParseError { line: p.peek().line, message: "expected ',' or ']' in list literal" }
+                    }
+                }
+            } else {
+                let _ = p.bump()
+            }
+            .Lit(.StrList(vals))
+        }
+        .Ident(name) => {
+            if name == "true" {
+                let _ = p.bump()
+                return .Lit(.Bool(true))
+            }
+            if name == "false" {
+                let _ = p.bump()
+                return .Lit(.Bool(false))
+            }
+            if name == "principal" || name == "resource" || name == "context" {
+                let _ = p.bump()
+                p.expect_kind(.Dot, "'.' after '$name'")?
+                let attr_tok = p.bump()
+                let attr_name = match attr_tok.kind {
+                    .Ident(a) => a
+                    _ => fail .ParseError { line: attr_tok.line, message: "expected attribute name after '$name.'" }
+                }
+                if name == "principal" {
+                    return .Subject(attr_name)
+                }
+                if name == "resource" {
+                    return .Resource(attr_name)
+                }
+                return .Env(attr_name)
+            }
+            let ent = p.parse_entity()?
+            .Lit(.Str(entity_canonical_str(ent)))
+        }
+        _ => fail .ParseError { line: t.line, message: "expected value expression" }
+    }
+}
+
+priv fn CedarParser.parse_or_expr(mut p: CedarParser, depth: u64) -> Predicate fails { Error } {
+    if depth >= MAX_CEDAR_DEPTH {
+        fail .ParseError { line: p.peek().line, message: "Cedar expression exceeds MAX_CEDAR_DEPTH ($MAX_CEDAR_DEPTH)" }
+    }
+    let first = p.parse_and_expr(depth + 1)?
+    let items: Vec<Predicate> = [first]
+    while p.peek().kind == .OrOr {
+        let t = p.bump()
+        p.bump_node(t.line)?
+        items.push(p.parse_and_expr(depth + 1)?)
+    }
+    if items.len() == 1 {
+        items[0].clone()
+    } else {
+        .Or(items)
+    }
+}
+
+priv fn CedarParser.parse_and_expr(mut p: CedarParser, depth: u64) -> Predicate fails { Error } {
+    if depth >= MAX_CEDAR_DEPTH {
+        fail .ParseError { line: p.peek().line, message: "Cedar expression exceeds MAX_CEDAR_DEPTH ($MAX_CEDAR_DEPTH)" }
+    }
+    let first = p.parse_not_expr(depth + 1)?
+    let items: Vec<Predicate> = [first]
+    while p.peek().kind == .AndAnd {
+        let t = p.bump()
+        p.bump_node(t.line)?
+        items.push(p.parse_not_expr(depth + 1)?)
+    }
+    if items.len() == 1 {
+        items[0].clone()
+    } else {
+        .And(items)
+    }
+}
+
+priv fn CedarParser.parse_not_expr(mut p: CedarParser, depth: u64) -> Predicate fails { Error } {
+    if depth >= MAX_CEDAR_DEPTH {
+        fail .ParseError { line: p.peek().line, message: "Cedar expression exceeds MAX_CEDAR_DEPTH ($MAX_CEDAR_DEPTH)" }
+    }
+    if p.peek().kind == .Bang {
+        let t = p.bump()
+        p.bump_node(t.line)?
+        let inner = p.parse_not_expr(depth + 1)?
+        return .Not(inner)
+    }
+    p.parse_primary_expr(depth + 1)?
+}
+
+priv fn is_in_keyword(t: CedarTok) -> bool {
+    match t.kind {
+        .Ident(name) => name == "in"
+        _ => false
+    }
+}
+
+priv fn is_contains_keyword(t: CedarTok) -> bool {
+    match t.kind {
+        .Ident(name) => name == "contains"
+        _ => false
+    }
+}
+
+priv fn CedarParser.parse_primary_expr(mut p: CedarParser, depth: u64) -> Predicate fails { Error } {
+    if depth >= MAX_CEDAR_DEPTH {
+        fail .ParseError { line: p.peek().line, message: "Cedar expression exceeds MAX_CEDAR_DEPTH ($MAX_CEDAR_DEPTH)" }
+    }
+    let t = p.peek()
+    if t.kind == .LParen {
+        let _ = p.bump()
+        let inner = p.parse_or_expr(depth + 1)?
+        p.expect_kind(.RParen, "')'")?
+        return inner
+    }
+    p.bump_node(t.line)?
+    let lhs = p.parse_value_ref()?
+    // Postfix `.contains(item_expr)` on attribute/list ref
+    if p.peek().kind == .Dot {
+        let _ = p.bump()
+        let mtok = p.bump()
+        if !is_contains_keyword(mtok) {
+            fail .ParseError { line: mtok.line, message: "unsupported method call (only '.contains(...)' is supported)" }
+        }
+        p.expect_kind(.LParen, "'(' after '.contains'")?
+        let item = p.parse_value_ref()?
+        p.expect_kind(.RParen, "')' after '.contains(...)'")?
+        return .Contains { list_ref: lhs, item_ref: item }
+    }
+    // Comparison operators: ==, !=, in
+    let op = p.peek()
+    if op.kind == .EqEq {
+        let _ = p.bump()
+        let rhs = p.parse_value_ref()?
+        return .Eq(lhs, rhs)
+    }
+    if op.kind == .NotEq {
+        let _ = p.bump()
+        let rhs = p.parse_value_ref()?
+        return .Neq(lhs, rhs)
+    }
+    if is_in_keyword(op) {
+        let _ = p.bump()
+        let rhs = p.parse_value_ref()?
+        match rhs {
+            .Lit(.StrList(xs)) => {
+                if xs.is_empty() {
+                    fail .ParseError { line: op.line, message: "'in []' empty list is not allowed" }
+                }
+                if xs.len() == 1 {
+                    return .Eq(lhs, .Lit(.Str(xs[0].clone())))
+                }
+                let alts: Vec<Predicate> = []
+                for x in xs {
+                    p.bump_node(op.line)?
+                    alts.push(.Eq(lhs.clone(), .Lit(.Str(x.clone()))))
+                }
+                return .Or(alts)
+            }
+            _ => return .Contains { list_ref: rhs, item_ref: lhs }
+        }
+    }
+    // Bare boolean attribute ref (`principal.is_admin`) -> strictly `== true` (Indeterminate fails closed).
+    match lhs {
+        .Lit(_) => fail .ParseError { line: t.line, message: "expected comparison operator ('==', '!=', 'in', or '.contains(...)')" }
+        _ => .Eq(lhs, .Lit(.Bool(true)))
+    }
+}
+
+/// Transactionally parse and load a Cedar-style policy document into `Enforcer`.
+///
+/// Supported syntax:
+/// - Optional `@id("rule-id")` annotation per statement
+/// - `permit(principal ..., action ..., resource ...)` / `forbid(...)`
+/// - Selectors for `principal`, `action`, `resource`: unconstrained, `==`, or `in`
+///   (`in` on `principal` maps to `valve`'s `role:` namespace; `in` on `resource` compiles
+///   to `resource.parents.contains("Type::id")`)
+/// - Zero or more `when { ... }` / `unless { ... }` clauses supporting `&&`, `||`, `!`,
+///   `==`, `!=`, `in`, `.contains(...)`, and `principal.*` / `resource.*` / `context.*` refs
+/// - Single-line (`// ...`) and block (`/* ... */`) comments
+///
+/// **Strict atomicity:** Every policy is parsed, expanded, validated, and duplicate-checked
+/// into staging buffers BEFORE any live state on `e` is modified.
+pub fn load_cedar_into(mut e: Enforcer, cedar_src: str) -> u64 fails { Error } {
+    let toks = tokenize_cedar(cedar_src)?
+    let p = CedarParser { toks: toks, pos: 0, nodes: 0 }
+    let staged_rules: Vec<PolicyRule> = []
+    let staged_ids = Set.new<str>()
+    let seq = e.next_csv_seq
+
+    while p.peek().kind != .Eof {
+        // Optional @id("...") annotation
+        let explicit_id: Option<str> = .None
+        if p.peek().kind == .At {
+            let at_tok = p.bump()
+            p.expect_ident("id")?
+            p.expect_kind(.LParen, "'(' after '@id'")?
+            let id_tok = p.bump()
+            match id_tok.kind {
+                .Str(rid) => {
+                    if rid.is_empty() || rid.len() > 128 {
+                        fail .ParseError { line: id_tok.line, message: "@id must be 1..=128 bytes" }
+                    }
+                    explicit_id = .Some(rid)
+                }
+                _ => fail .ParseError { line: at_tok.line, message: "expected string id inside @id(...)" }
+            }
+            p.expect_kind(.RParen, "')' after '@id(...)'")?
+        }
+
+        // Effect keyword: permit or forbid
+        let eff_tok = p.bump()
+        let effect: Effect = match eff_tok.kind {
+            .Ident(kw) => {
+                if kw == "permit" {
+                    .Allow
+                } else if kw == "forbid" {
+                    .Deny
+                } else {
+                    fail .ParseError { line: eff_tok.line, message: "expected 'permit' or 'forbid', got '$kw'" }
+                }
+            }
+            _ => fail .ParseError { line: eff_tok.line, message: "expected 'permit' or 'forbid'" }
+        }
+
+        p.expect_kind(.LParen, "'(' after permit/forbid")?
+
+        // 1. principal
+        p.expect_ident("principal")?
+        let principals: Vec<str> = []
+        let pk = p.peek()
+        if pk.kind == .EqEq {
+            let _ = p.bump()
+            let ent = p.parse_entity()?
+            principals.push(map_principal_eq(ent, pk.line)?)
+        } else if is_in_keyword(pk) {
+            let _ = p.bump()
+            if p.peek().kind == .LBracket {
+                let ents = p.parse_entity_list()?
+                for ent in ents {
+                    principals.push(map_principal_in(ent, pk.line)?)
+                }
+            } else {
+                let ent = p.parse_entity()?
+                principals.push(map_principal_in(ent, pk.line)?)
+            }
+        } else {
+            principals.push("*")
+        }
+        p.expect_kind(.Comma, "',' after principal clause")?
+
+        // 2. action
+        p.expect_ident("action")?
+        let actions: Vec<str> = []
+        let ak = p.peek()
+        if ak.kind == .EqEq {
+            let _ = p.bump()
+            let ent = p.parse_entity()?
+            actions.push(map_action_ent(ent, ak.line)?)
+        } else if is_in_keyword(ak) {
+            let _ = p.bump()
+            if p.peek().kind == .LBracket {
+                let ents = p.parse_entity_list()?
+                for ent in ents {
+                    actions.push(map_action_ent(ent, ak.line)?)
+                }
+            } else {
+                let ent = p.parse_entity()?
+                actions.push(map_action_ent(ent, ak.line)?)
+            }
+        } else {
+            actions.push("*")
+        }
+        p.expect_kind(.Comma, "',' after action clause")?
+
+        // 3. resource
+        p.expect_ident("resource")?
+        let resources: Vec<str> = []
+        let extra_preds: Vec<Predicate> = []
+        let rk = p.peek()
+        if rk.kind == .EqEq {
+            let _ = p.bump()
+            let ent = p.parse_entity()?
+            resources.push(map_resource_eq(ent, rk.line)?)
+        } else if is_in_keyword(rk) {
+            let _ = p.bump()
+            resources.push("*")
+            if p.peek().kind == .LBracket {
+                let ents = p.parse_entity_list()?
+                let alts: Vec<Predicate> = []
+                for ent in ents {
+                    alts.push(.Contains {
+                        list_ref: .Resource("parents"),
+                        item_ref: .Lit(.Str(entity_canonical_str(ent))),
+                    })
+                }
+                if alts.len() == 1 {
+                    extra_preds.push(alts[0].clone())
+                } else {
+                    extra_preds.push(.Or(alts))
+                }
+            } else {
+                let ent = p.parse_entity()?
+                extra_preds.push(.Contains {
+                    list_ref: .Resource("parents"),
+                    item_ref: .Lit(.Str(entity_canonical_str(ent))),
+                })
+            }
+        } else {
+            resources.push("*")
+        }
+        p.expect_kind(.RParen, "')' after resource clause")?
+
+        // Optional when { ... } / unless { ... } clauses
+        while true {
+            let ct = p.peek()
+            match ct.kind {
+                .Ident(kw) => {
+                    if kw == "when" || kw == "unless" {
+                        let _ = p.bump()
+                        p.expect_kind(.LBrace, "'{' after '$kw'")?
+                        p.nodes = 0
+                        let expr = p.parse_or_expr(0)?
+                        p.expect_kind(.RBrace, "'}' after '$kw' block")?
+                        if kw == "unless" {
+                            extra_preds.push(.Not(expr))
+                        } else {
+                            extra_preds.push(expr)
+                        }
+                    } else {
+                        break
+                    }
+                }
+                _ => break
+            }
+        }
+        p.expect_kind(.Semi, "';' at end of Cedar policy")?
+
+        let combined_cond: Option<Predicate> = if extra_preds.is_empty() {
+            .None
+        } else if extra_preds.len() == 1 {
+            .Some(extra_preds[0].clone())
+        } else {
+            .Some(.And(extra_preds))
+        }
+
+        // Guard against Cartesian product expansion DoS before allocating rules.
+        let p_len = principals.len()
+        let a_len = actions.len()
+        let r_len = resources.len()
+        if p_len > MAX_CEDAR_POLICIES || a_len > MAX_CEDAR_POLICIES || r_len > MAX_CEDAR_POLICIES {
+            fail .BudgetExceeded(MAX_CEDAR_POLICIES)
+        }
+        let pa = p_len * a_len
+        if pa > MAX_CEDAR_POLICIES || pa * r_len > MAX_CEDAR_POLICIES {
+            fail .BudgetExceeded(MAX_CEDAR_POLICIES)
+        }
+        let expanded = pa * r_len
+        if staged_rules.len() + expanded > MAX_CEDAR_POLICIES {
+            fail .BudgetExceeded(MAX_CEDAR_POLICIES)
+        }
+
+        let sub_idx: u64 = 0
+        for sub in principals {
+            for act in actions {
+                for res in resources {
+                    let rid = match explicit_id {
+                        .Some(base_id) => {
+                            if expanded == 1 {
+                                base_id.clone()
+                            } else {
+                                "$base_id:$sub_idx"
+                            }
+                        }
+                        .None => {
+                            let auto_id = "cedar:$seq"
+                            while e.rule_ids.contains(auto_id) || staged_ids.contains(auto_id) {
+                                seq += 1
+                                auto_id = "cedar:$seq"
+                            }
+                            seq += 1
+                            auto_id
+                        }
+                    }
+                    sub_idx += 1
+                    if e.rule_ids.contains(rid) || staged_ids.contains(rid) {
+                        fail .InvalidPolicy("duplicate Cedar policy rule id '$rid'")
+                    }
+                    let rule = PolicyRule {
+                        id: rid.clone()
+                        subject: sub.clone()
+                        domain: "*"
+                        object: res.clone()
+                        action: act.clone()
+                        effect: effect
+                        priority: 0
+                        condition: combined_cond.clone()
+                    }
+                    let _ = validate_policy_rule(rule) catch {
+                        err => fail .ParseError { line: eff_tok.line, message: "$err" }
+                    }
+                    staged_ids.insert(rid)
+                    staged_rules.push(rule)
+                }
+            }
+        }
+    }
+
+    if e.rules.len() + staged_rules.len() > MAX_POLICIES {
+        fail .BudgetExceeded(MAX_POLICIES)
+    }
+
+    // Infallible atomic commit.
+    let inserted: u64 = 0
+    for rule in staged_rules {
+        insert_validated_policy(mut e, rule)
+        inserted += 1
+    }
+    e.next_csv_seq = seq
+    inserted
+}
+
+/// Convenience constructor creating a new `DenyOverrides` `Enforcer` loaded with `cedar_src`.
+pub fn load_cedar(cedar_src: str) -> Enforcer fails { Error } {
+    let e = Enforcer.new()
+    let _ = load_cedar_into(mut e, cedar_src)?
+    e
+}
