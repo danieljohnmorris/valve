@@ -1219,3 +1219,47 @@ test "property: three-valued ABAC Has and Not(Indeterminate) laws" {
         }
     }
 }
+
+test "CedarSchema validates entity types and action applicability" {
+    let schema = CedarSchema.new()
+    schema.add_principal_type("user")
+    schema.add_resource_type("tool")
+    schema.add_action("invoke", ["user"], ["tool"])
+
+    let good = PolicyRule.allow("p1", PolicyTarget { subject: "user:alice", domain: "prod", object: "tool:search", action: "invoke" })
+    schema.validate_rule(good)?
+
+    let bad_action = PolicyRule.allow("p2", PolicyTarget { subject: "user:alice", domain: "prod", object: "tool:search", action: "nuke" })
+    let r_act = try { schema.validate_rule(bad_action)? }
+    assert r_act is .Err(_)
+
+    let bad_res = PolicyRule.allow("p3", PolicyTarget { subject: "user:alice", domain: "prod", object: "secret:key", action: "invoke" })
+    let r_res = try { schema.validate_rule(bad_res)? }
+    assert r_res is .Err(_)
+}
+
+test "EntityHierarchy resolves transitive groups safely with cycle handling" {
+    let h = EntityHierarchy.new()
+    h.add_parent("user:alice", "group:eng")?
+    h.add_parent("group:eng", "group:staff")?
+    h.add_parent("group:staff", "group:eng")? // deliberate cycle
+
+    assert h.is_in("user:alice", "user:alice")?
+    assert h.is_in("user:alice", "group:eng")?
+    assert h.is_in("user:alice", "group:staff")?
+    assert !h.is_in("user:alice", "group:exec")?
+}
+
+test "Enforcer.enforce_trace captures all matched allow, deny, and indeterminate rules" {
+    let e = Enforcer.new()
+    e.add_policy(PolicyRule.allow("allow-1", PolicyTarget { subject: "user:alice", domain: "prod", object: "doc:1", action: "read" }))?
+    e.add_policy(PolicyRule.allow("allow-2", PolicyTarget { subject: "*", domain: "prod", object: "doc:1", action: "read" }))?
+    e.add_policy(PolicyRule.deny("deny-1", PolicyTarget { subject: "user:alice", domain: "prod", object: "doc:1", action: "read" }))?
+
+    let trace = e.enforce_trace(Request.of(PolicyTarget { subject: "user:alice", domain: "prod", object: "doc:1", action: "read" }))
+    assert !trace.allowed
+    assert trace.winning_rule_id == .Some("deny-1")
+    assert trace.matched_allow_ids.len() == 2
+    assert trace.matched_deny_ids.len() == 1
+    assert trace.matched_deny_ids[0] == "deny-1"
+}

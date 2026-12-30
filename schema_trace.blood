@@ -1,0 +1,272 @@
+namespace valve
+
+/// Maximum hops allowed during `EntityHierarchy` transitive membership traversal.
+pub const MAX_ENTITY_DEPTH: u64 = 32
+/// Maximum entities visited in a single `EntityHierarchy` lookup.
+pub const MAX_ENTITY_VISITED: u64 = 1024
+
+/// Action applicability entry in a `CedarSchema`.
+@derive(Eq, Show)
+pub struct ActionSpec {
+    pub action: str,
+    pub principal_types: Vec<str>,
+    pub resource_types: Vec<str>,
+}
+
+/// Declarative Cedar-style schema validating entity type prefixes (`Type::"id"` or `type:id`)
+/// and per-action principal/resource type applicability.
+@derive(Eq, Show)
+pub struct CedarSchema {
+    pub principal_types: Vec<str>,
+    pub resource_types: Vec<str>,
+    pub actions: Vec<ActionSpec>,
+}
+
+pub fn CedarSchema.new() -> CedarSchema {
+    CedarSchema {
+        principal_types: []
+        resource_types: []
+        actions: []
+    }
+}
+
+pub fn CedarSchema.add_principal_type(mut s: CedarSchema, ty: str) {
+    s.principal_types.push(ty.clone())
+}
+
+pub fn CedarSchema.add_resource_type(mut s: CedarSchema, ty: str) {
+    s.resource_types.push(ty.clone())
+}
+
+pub fn CedarSchema.add_action(mut s: CedarSchema, action: str, principal_types: Vec<str>, resource_types: Vec<str>) {
+    s.actions.push(ActionSpec {
+        action: action.clone()
+        principal_types: principal_types.clone()
+        resource_types: resource_types.clone()
+    })
+}
+
+priv fn extract_entity_type(ident: str) -> Option<str> {
+    if ident == "*" || ident.is_empty() {
+        return .None
+    }
+    // Support both Cedar `User::"alice"` and valve `user:alice` / `role:admin`
+    for i in 0..ident.len() {
+        if ident.byte(i) == 58 {
+            if i == 0 {
+                return .None
+            }
+            return .Some(ident[0..i].clone())
+        }
+    }
+    .None
+}
+
+priv fn vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate a single `PolicyRule` against this `CedarSchema`.
+pub fn CedarSchema.validate_rule(s: CedarSchema, rule: PolicyRule) fails { Error } {
+    let matched_action: Option<ActionSpec> = .None
+    if rule.action != "*" {
+        for a in s.actions {
+            if a.action == rule.action {
+                matched_action = .Some(a.clone())
+            }
+        }
+        if matched_action is .None {
+            fail .InvalidPolicy("rule '${rule.id}' references undeclared action '${rule.action}'")
+        }
+    }
+
+    let pty_opt = extract_entity_type(rule.subject)
+    if pty_opt is .Some(pty) {
+        if pty != "role" {
+            if !vec_contains_str(s.principal_types, pty) {
+                fail .InvalidPolicy("rule '${rule.id}' references undeclared principal type '$pty'")
+            }
+            if matched_action is .Some(aspec) {
+                if !aspec.principal_types.is_empty() && !vec_contains_str(aspec.principal_types, pty) {
+                    fail .InvalidPolicy("principal type '$pty' not allowed for action '${rule.action}'")
+                }
+            }
+        }
+    }
+
+    let rty_opt = extract_entity_type(rule.object)
+    if rty_opt is .Some(rty) {
+        if !vec_contains_str(s.resource_types, rty) {
+            fail .InvalidPolicy("rule '${rule.id}' references undeclared resource type '$rty'")
+        }
+        if matched_action is .Some(aspec) {
+            if !aspec.resource_types.is_empty() && !vec_contains_str(aspec.resource_types, rty) {
+                fail .InvalidPolicy("resource type '$rty' not allowed for action '${rule.action}'")
+            }
+        }
+    }
+}
+
+/// Validate every rule currently loaded in an `Enforcer` against this `CedarSchema`.
+pub fn CedarSchema.validate_enforcer(s: CedarSchema, e: Enforcer) fails { Error } {
+    for r in e.rules {
+        s.validate_rule(r)?
+    }
+}
+
+/// Cycle-safe, bounded entity-group hierarchy for transitive Cedar `in` membership resolution.
+@derive(Eq, Show)
+pub struct EntityHierarchy {
+    parents: Map<str, Vec<str>>,
+}
+
+pub fn EntityHierarchy.new() -> EntityHierarchy {
+    EntityHierarchy { parents: Map.new<str, Vec<str>>() }
+}
+
+/// Declare `entity in parent` (idempotent; validates identifiers).
+pub fn EntityHierarchy.add_parent(mut h: EntityHierarchy, entity: str, parent: str) fails { Error } {
+    validate_ident("entity", entity, 256)?
+    validate_ident("parent", parent, 256)?
+    let cur = match try { h.parents.get(entity)? } {
+        .Ok(v) => v.clone()
+        .Err(_) => []
+    }
+    if !vec_contains_str(cur, parent) {
+        cur.push(parent.clone())
+        h.parents.insert(entity.clone(), cur)
+    }
+}
+
+/// Return all transitive ancestor groups of `entity` (cycle-safe, bounded by `MAX_ENTITY_DEPTH` & `MAX_ENTITY_VISITED`).
+pub fn EntityHierarchy.ancestors(h: EntityHierarchy, entity: str) -> Vec<str> fails { Error } {
+    validate_ident("entity", entity, 256)?
+    let visited = Set.new<str>()
+    let out: Vec<str> = []
+    let frontier: Vec<str> = [entity.clone()]
+    visited.insert(entity.clone())
+
+    let depth: u64 = 0
+    while !frontier.is_empty() {
+        if depth >= MAX_ENTITY_DEPTH {
+            fail .DepthExceeded(MAX_ENTITY_DEPTH)
+        }
+        let next_frontier: Vec<str> = []
+        for node in frontier {
+            let ps_res = try { h.parents.get(node)? }
+            if ps_res is .Ok(ps) {
+                for p in ps {
+                    if !visited.contains(p) {
+                        if visited.len() >= MAX_ENTITY_VISITED {
+                            fail .BudgetExceeded(MAX_ENTITY_VISITED)
+                        }
+                        visited.insert(p.clone())
+                        out.push(p.clone())
+                        next_frontier.push(p.clone())
+                    }
+                }
+            }
+        }
+        frontier = next_frontier
+        depth += 1
+    }
+    out
+}
+
+/// Returns `true` iff `entity == target` or `target` is a transitive ancestor of `entity`.
+pub fn EntityHierarchy.is_in(h: EntityHierarchy, entity: str, target: str) -> bool fails { Error } {
+    if entity == target {
+        return true
+    }
+    let ancs = h.ancestors(entity)?
+    vec_contains_str(ancs, target)
+}
+
+/// Full structured audit trace returned by `Enforcer.enforce_trace`:
+/// captures every matching `Permit`, every matching `Forbid`, and every `Indeterminate` rule.
+@derive(Eq, Show)
+pub struct DecisionTrace {
+    pub allowed: bool,
+    pub winning_rule_id: Option<str>,
+    pub matched_allow_ids: Vec<str>,
+    pub matched_deny_ids: Vec<str>,
+    pub indeterminate_ids: Vec<str>,
+    pub role_chain: Vec<str>,
+    pub reason: str,
+}
+
+/// Evaluate `req` and return a complete structured `DecisionTrace` listing all matched permit,
+/// forbid, and indeterminate rules alongside the final fail-closed decision.
+pub fn Enforcer.enforce_trace(e: Enforcer, req: Request) -> DecisionTrace {
+    let dec = e.enforce_explain(req)
+    let allows: Vec<str> = []
+    let denies: Vec<str> = []
+    let indets: Vec<str> = []
+
+    let valid = try { validate_request(req)? }
+    if valid is .Err(_) {
+        return DecisionTrace {
+            allowed: false
+            winning_rule_id: .None
+            matched_allow_ids: []
+            matched_deny_ids: []
+            indeterminate_ids: []
+            role_chain: []
+            reason: dec.reason
+        }
+    }
+
+    let roles_res = try { e.roles.inherited_roles(req.subject, req.domain)? }
+    let inherited_set = Set.new<str>()
+    if roles_res is .Ok(v) {
+        for r in v {
+            inherited_set.insert(r.clone())
+        }
+    } else {
+        return DecisionTrace {
+            allowed: false
+            winning_rule_id: .None
+            matched_allow_ids: []
+            matched_deny_ids: []
+            indeterminate_ids: []
+            role_chain: []
+            reason: dec.reason
+        }
+    }
+
+    let work_used: u64 = 0
+    let candidates = candidate_rule_indices(e, req.domain)
+    for idx in candidates {
+        let rule = e.rules[idx]
+        match rule_matches(rule, req, inherited_set, mut work_used, MAX_ENFORCE_WORK) {
+            .NoMatch => {}
+            .Indeterminate => {
+                indets.push(rule.id.clone())
+                if work_used > MAX_ENFORCE_WORK {
+                    break
+                }
+            }
+            .Match(_) => {
+                match rule.effect {
+                    .Allow => allows.push(rule.id.clone())
+                    .Deny => denies.push(rule.id.clone())
+                }
+            }
+        }
+    }
+
+    DecisionTrace {
+        allowed: dec.allowed
+        winning_rule_id: dec.matched_rule_id
+        matched_allow_ids: allows
+        matched_deny_ids: denies
+        indeterminate_ids: indets
+        role_chain: dec.role_chain
+        reason: dec.reason
+    }
+}
