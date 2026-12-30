@@ -1,6 +1,7 @@
 # valve
 
 [![CI](https://github.com/danieljohnmorris/valve/actions/workflows/ci.yml/badge.svg)](https://github.com/danieljohnmorris/valve/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-valve-dc1f3a)](https://danieljohnmorris.github.io/valve/)
 [![blood.so](https://img.shields.io/badge/blood.so-listed-dc1f3a)](https://blood.so/project/danieljohnmorris--valve/?utm_source=github&utm_medium=badge)
 [![Blood](https://img.shields.io/badge/blood-0.0.26-8B0000)](https://blood-lang.org)
 [![Capabilities](https://img.shields.io/badge/caps-none%20(%5B%5D)-brightgreen)](./package.blood)
@@ -9,6 +10,8 @@
 **Zero-capability (`caps: []`), pure-Blood RBAC, ABAC, and Google Zanzibar-style ReBAC authorization engine for [Blood](https://github.com/anomalyco/blood) (`v0.0.26`).**
 
 `valve` performs deterministic, in-memory authorization evaluation with **zero host capabilities** and **zero FFI** required in `package.blood`.
+
+- **Documentation (v0.3.0):** [danieljohnmorris.github.io/valve/](https://danieljohnmorris.github.io/valve/) · [Coming from Casbin / Cedar / SpiceDB](https://danieljohnmorris.github.io/valve/from-casbin.html)
 
 ## Features
 
