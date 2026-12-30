@@ -5,6 +5,7 @@
 [![Blood](https://img.shields.io/badge/blood-0.0.26-8B0000)](https://blood-lang.org)
 [![Capabilities](https://img.shields.io/badge/caps-none%20(%5B%5D)-brightgreen)](./package.blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![BloodPkg](https://bloodpkg.org/badge/danieljohnmorris/valve.svg)](https://bloodpkg.org/pkg/danieljohnmorris/valve/)
 
 **Zero-capability (`caps: []`), pure-Blood RBAC, ABAC, and Google Zanzibar-style ReBAC authorization engine for [Blood](https://github.com/anomalyco/blood) (`v0.0.26`).**
 
